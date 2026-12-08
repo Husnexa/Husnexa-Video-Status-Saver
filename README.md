@@ -46,18 +46,20 @@ while the download engine sets itself up.
 
 <table>
 <tr>
-<td align="center"><img src="docs/screenshots/home-light.png" width="230" alt="Home screen"><br><sub>Paste a link or Share → Husnexa</sub></td>
-<td align="center"><img src="docs/screenshots/choose-quality.png" width="230" alt="Choosing video or audio and quality"><br><sub>Video or audio, pick the quality</sub></td>
-<td align="center"><img src="docs/screenshots/saved.png" width="230" alt="Download finished"><br><sub>Saved to Download/Husnexa</sub></td>
+<td align="center"><img src="docs/screenshots/home-light.png" width="190" alt="Home screen"><br><sub>Paste a link or Share → Husnexa</sub></td>
+<td align="center"><img src="docs/screenshots/choose-quality.png" width="190" alt="Choosing video or audio and quality"><br><sub>Video or audio, pick the quality</sub></td>
+<td align="center"><img src="docs/screenshots/saved.png" width="190" alt="Download finished"><br><sub>Saved to Download/Husnexa</sub></td>
+<td align="center"><img src="docs/screenshots/status-saver.png" width="190" alt="WhatsApp Status Saver"><br><sub>WhatsApp Status Saver</sub></td>
 </tr>
 <tr>
-<td align="center"><img src="docs/screenshots/history.png" width="230" alt="Download history"><br><sub>History: play again or remove</sub></td>
-<td align="center"><img src="docs/screenshots/settings.png" width="230" alt="Settings"><br><sub>MP4/MKV, folders, sign-in, updates</sub></td>
-<td align="center"><img src="docs/screenshots/home-dark.png" width="230" alt="Dark theme"><br><sub>Dark theme</sub></td>
+<td align="center"><img src="docs/screenshots/history.png" width="190" alt="Download history"><br><sub>History: play again or remove</sub></td>
+<td align="center"><img src="docs/screenshots/settings.png" width="190" alt="Settings"><br><sub>MP4/MKV, folders, sign-in, updates</sub></td>
+<td align="center"><img src="docs/screenshots/home-dark.png" width="190" alt="Dark theme"><br><sub>Dark theme</sub></td>
+<td></td>
 </tr>
 </table>
 
-<sub>Video titles, creators and thumbnails are blurred in the screenshots.</sub>
+<sub>Video titles, creators and thumbnails are blurred. The Status Saver screenshot shows sample status images.</sub>
 
 ## Features
 
@@ -67,7 +69,7 @@ while the download engine sets itself up.
 - **No watermark** on TikTok and Snapchat videos
 - **Video (MP4 or MKV) or audio (MP3, M4A, WAV)**, clip a part, embed subtitles and cover art
 - **Playlists and many links at once**, plus a **queue** that keeps downloading in the background
-- **WhatsApp and WhatsApp Business status saver**
+- **WhatsApp and WhatsApp Business status saver**: shows only statuses (never your chat photos or videos), save one or all, clear the list
 - **Sign in inside the app** (X, Instagram, Facebook, TikTok, Reddit) for private and 18+ posts
 - **Updates itself:** the download engine stays current on its own, and new app versions
   are offered in the app the moment they are released here

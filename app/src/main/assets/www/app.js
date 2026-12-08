@@ -921,9 +921,12 @@
       const label = st.label || 'WhatsApp';
       $('waOpenApp').textContent = 'Open ' + label;
       if (!st.granted) {
-        $('waSetupTitle').textContent = st.installed === false ? `${label} is not installed` : `Save ${label} statuses`;
-        show($('waSteps'), st.installed !== false);
-        show($('waGrant'), st.installed !== false);
+        // A dual/cloned WhatsApp may not be detected, so access can still be given by hand.
+        $('waSetupTitle').textContent = st.installed === false
+          ? `${label} not found on this phone`
+          : `Save ${label} statuses`;
+        show($('waSteps'), true);
+        show($('waGrant'), true);
         show($('waOpenApp'), st.installed !== false);
         show($('waSetup'), true);
         show($('waReady'), false);

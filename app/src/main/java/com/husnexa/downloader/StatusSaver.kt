@@ -69,14 +69,20 @@ object StatusSaver {
     fun hasAccess(ctx: Context, app: App): Boolean {
         if (!useTree) return true
         val tree = savedTree(ctx, app) ?: return false
+        // A folder picked before the stricter check (e.g. WhatsApp/Media) must be picked again.
+        if (!isStatusesTree(app, DocumentsContract.getTreeDocumentId(tree))) return false
         return ctx.contentResolver.persistedUriPermissions.any { it.uri == tree && it.isReadPermission }
     }
 
     /** Keeps access to the folder the user picked. Returns an error message, or null when it is right. */
+    /** True only for WhatsApp's (or WhatsApp Business's) own ".../<folder>/Media/.Statuses" folder. */
+    private fun isStatusesTree(app: App, docId: String) =
+        docId.substringAfter(':').endsWith("${app.folder}/Media/.Statuses", ignoreCase = true)
+
     fun acceptTree(ctx: Context, app: App, tree: Uri): String? {
         val docId = DocumentsContract.getTreeDocumentId(tree)
-        if (!docId.endsWith(".Statuses")) {
-            return "Please choose the .Statuses folder (it opens there — just tap \"Use this folder\")."
+        if (!isStatusesTree(app, docId)) {
+            return "Please choose ${app.label}'s .Statuses folder (it opens there — just tap \"Use this folder\")."
         }
         ctx.contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("tree_${app.id}", tree.toString()).apply()
@@ -156,10 +162,31 @@ object StatusSaver {
         }
     }
 
+    /**
+     * WhatsApp names media it receives in chats like "VID-20261201-WA0003.mp4" or
+     * "IMG-20261201-WA0012.jpg"; status files have random names. A chat file is never a status,
+     * so it is left out even if a phone's file provider returns it.
+     */
+    private val CHAT_MEDIA_NAME = Regex("""^(IMG|VID|AUD|PTT|STK|DOC|GIF)-\d{8}-WA\d+""", RegexOption.IGNORE_CASE)
+
+    private fun isChatMedia(name: String) = CHAT_MEDIA_NAME.containsMatchIn(name)
+
+    /** Counts of files left out in the last listing, written to the problem report's log. */
+    private fun logSkipped(chat: Int, outside: Int) {
+        if (chat == 0 && outside == 0) return
+        try {
+            java.io.File(Engine.dataDir, "app.log")
+                .appendText("Status saver: left out $chat chat file(s) and $outside file(s) outside .Statuses\n")
+        } catch (_: Exception) {}
+    }
+
     private fun listTree(ctx: Context, app: App): List<Item> {
         val tree = savedTree(ctx, app) ?: return emptyList()
-        val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        val treeId = DocumentsContract.getTreeDocumentId(tree)
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, treeId)
         val out = mutableListOf<Item>()
+        var skippedChat = 0
+        var skippedOutside = 0
         ctx.contentResolver.query(
             children,
             arrayOf(
@@ -169,13 +196,20 @@ object StatusSaver {
             ), null, null, null
         )?.use { c ->
             while (c.moveToNext()) {
+                val docId = c.getString(0) ?: continue
                 val name = c.getString(1) ?: continue
                 if (name.startsWith(".")) continue
+                // Only files directly inside the .Statuses folder. Some phones' file providers
+                // also return documents from elsewhere (e.g. the chat media folders).
+                val parent = docId.substringBeforeLast('/', "")
+                if (parent != treeId) { skippedOutside++; continue }
+                if (isChatMedia(name)) { skippedChat++; continue }
                 val video = kind(name, c.getString(2)) ?: continue
-                val uri = DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0))
+                val uri = DocumentsContract.buildDocumentUriUsingTree(tree, docId)
                 out += Item(keyOf(uri.toString()), name, video, c.getLong(3), c.getLong(4), uri, null)
             }
         }
+        logSkipped(skippedChat, skippedOutside)
         return out
     }
 
@@ -187,7 +221,7 @@ object StatusSaver {
         )
         return dirs.flatMap { dir ->
             dir.listFiles().orEmpty().mapNotNull { f ->
-                if (!f.isFile || f.name.startsWith(".")) return@mapNotNull null
+                if (!f.isFile || f.name.startsWith(".") || isChatMedia(f.name)) return@mapNotNull null
                 val video = kind(f.name, null) ?: return@mapNotNull null
                 Item(keyOf(f.absolutePath), f.name, video, f.length(), f.lastModified(), null, f)
             }
