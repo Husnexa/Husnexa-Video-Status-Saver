@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data:; base-uri 'none'; form-action 'none'">
+  <title>Husnexa: Video &amp; Status Saver</title>
+  <link rel="stylesheet" href="app.css">
+  <script src="android_bridge.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <img class="logo" src="logo.png" alt="">
+    <div class="brand">
+      <div class="brand-name">Husnexa</div>
+      <div class="brand-sub" id="viewTitle">Video &amp; Status Saver</div>
+    </div>
+    <button class="icon-btn" id="themeBtn" aria-label="Switch theme">
+      <svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z"/></svg>
+    </button>
+  </header>
+
+  <main id="main">
+    <!-- ============ DOWNLOAD ============ -->
+    <section class="view active" id="view-download">
+      <div class="card input-card">
+        <textarea id="linkInput" rows="1" placeholder="Paste a video, audio or playlist link" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+        <div class="row">
+          <button class="btn ghost" id="pasteBtn">
+            <svg viewBox="0 0 24 24"><path d="M9 4h6v3H9zM7 5H5v16h14V5h-2"/></svg>Paste
+          </button>
+          <button class="btn primary grow" id="analyzeBtn">Analyze</button>
+        </div>
+        <button class="chip hidden" id="clipChip">
+          <span class="chip-label">Copied link</span><span class="chip-url" id="clipUrl"></span><span class="chip-go">Use</span>
+        </button>
+      </div>
+
+      <div class="card err-card hidden" id="errorCard" role="alert">
+        <div class="err-icon" aria-hidden="true">!</div>
+        <div class="err-body">
+          <div class="err-title">Couldn’t read this link</div>
+          <div class="muted small" id="errText"></div>
+          <div class="row">
+            <button class="btn small primary" id="errRetry">Try again</button>
+            <button class="btn small ghost" id="errClear">Clear link</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card status-card hidden" id="busyCard">
+        <div class="spinner"></div><div id="busyText">Reading the link…</div>
+      </div>
+
+      <!-- Single video -->
+      <div class="card hidden" id="resultCard">
+        <div class="thumb">
+          <img id="rThumb" alt="" referrerpolicy="no-referrer">
+          <span class="badge left" id="rPlatform"></span>
+          <span class="badge right" id="rDuration"></span>
+        </div>
+        <h2 class="title" id="rTitle"></h2>
+        <div class="muted" id="rChannel"></div>
+
+        <div class="seg" id="typeSeg">
+          <button data-type="video" class="on">Video</button>
+          <button data-type="audio">Audio</button>
+        </div>
+        <div class="grid" id="qualityGrid"></div>
+
+        <details class="more">
+          <summary>More options</summary>
+          <div class="more-body">
+            <div class="field-label">Cut a clip (optional)</div>
+            <div class="row">
+              <input class="input" id="clipStart" placeholder="Start 0:00" inputmode="numeric">
+              <span class="muted">to</span>
+              <input class="input" id="clipEnd" placeholder="End 1:30" inputmode="numeric">
+            </div>
+            <label class="switch-row"><span>Embed subtitles</span><input type="checkbox" id="optSubs"><i></i></label>
+            <label class="switch-row"><span>Embed title, chapters &amp; cover art</span><input type="checkbox" id="optMeta"><i></i></label>
+          </div>
+        </details>
+      </div>
+
+      <!-- Playlist / several links -->
+      <div class="card hidden" id="batchCard">
+        <div class="batch-head">
+          <div>
+            <h2 class="title" id="bTitle"></h2>
+            <div class="muted" id="bCount"></div>
+          </div>
+          <button class="btn small ghost" id="bSelectAll">Select none</button>
+        </div>
+        <div class="seg" id="bTypeSeg">
+          <button data-type="video" class="on">Video</button>
+          <button data-type="MP3">MP3</button>
+          <button data-type="M4A">M4A</button>
+        </div>
+        <label class="select-row" id="bCapRow">
+          <span>Max quality</span>
+          <select id="bCap">
+            <option value="best" selected>Best (original)</option>
+            <option value="1080">1080p</option>
+            <option value="720">720p</option>
+            <option value="480">480p</option>
+            <option value="360">360p</option>
+          </select>
+        </label>
+        <div class="list" id="bList"></div>
+      </div>
+
+      <!-- Progress -->
+      <div class="card hidden" id="progressCard">
+        <img class="progress-thumb hidden" id="pThumb" alt="" referrerpolicy="no-referrer">
+        <div class="progress-top">
+          <div class="progress-title" id="pTitle">Downloading…</div>
+          <div class="progress-pct" id="pPct">0%</div>
+        </div>
+        <div class="bar"><div class="bar-fill" id="pFill"></div></div>
+        <div class="progress-stats">
+          <span id="pSpeed"></span><span id="pEta"></span><span id="pSize"></span>
+        </div>
+        <div class="muted small" id="pBatch"></div>
+        <div class="row">
+          <button class="btn ghost grow" id="pauseBtn">Pause</button>
+          <button class="btn danger grow" id="cancelBtn">Cancel</button>
+        </div>
+      </div>
+
+      <!-- Done -->
+      <div class="card hidden" id="doneCard">
+        <div class="done-head">
+          <div class="done-icon">✓</div>
+          <div>
+            <div class="done-title" id="dTitle">Saved</div>
+            <div class="muted small" id="dSub">Download/Husnexa</div>
+          </div>
+        </div>
+        <div class="row">
+          <button class="btn primary grow" id="playBtn">Play</button>
+          <button class="btn ghost" id="folderBtn">Folder</button>
+          <button class="btn ghost" id="newBtn">New</button>
+        </div>
+      </div>
+
+      <div class="hint" id="emptyHint">
+        <div class="hint-icon">
+          <svg viewBox="0 0 24 24"><path d="M12 3v12m0 0-5-5m5 5 5-5M4 17v3h16v-3"/></svg>
+        </div>
+        <div class="hint-title">Download videos &amp; music</div>
+        <div class="muted">Paste a link above — or in YouTube, Instagram, TikTok or any app tap
+          <b>Share → Husnexa</b>.</div>
+        <div class="platforms">YouTube · Instagram · TikTok · Facebook · X · Reddit · Vimeo · SoundCloud · 1000+ more</div>
+        <div class="crafted">
+          <img src="hx.png" alt="HX">
+          <span>Crafted by <b>M.Husnan</b></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ WHATSAPP STATUS ============ -->
+    <section class="view" id="view-status">
+      <div class="seg" id="waSeg">
+        <button data-app="whatsapp" class="on">WhatsApp</button>
+        <button data-app="business">WA Business</button>
+      </div>
+
+      <div class="card status-setup hidden" id="waSetup">
+        <div class="hint-icon wa-icon">
+          <svg viewBox="0 0 24 24"><path d="M3 21l1.7-5A8.5 8.5 0 1 1 8 19.5z"/></svg>
+        </div>
+        <div class="hint-title" id="waSetupTitle">Save WhatsApp statuses</div>
+        <ol class="steps" id="waSteps">
+          <li>Open WhatsApp and watch the statuses you want.</li>
+          <li>Come back and tap <b>Allow access</b>.</li>
+          <li>The <b>.Statuses</b> folder opens — tap <b>Use this folder</b>, then <b>Allow</b>.</li>
+        </ol>
+        <button class="btn primary" id="waGrant">Allow access</button>
+        <button class="btn ghost" id="waOpenApp">Open WhatsApp</button>
+      </div>
+
+      <div class="hidden" id="waReady">
+        <div class="section-head">
+          <div class="seg seg-small" id="waFilter">
+            <button data-f="all" class="on">All</button>
+            <button data-f="image">Photos</button>
+            <button data-f="video">Videos</button>
+          </div>
+          <button class="icon-btn small" id="waRefresh" aria-label="Refresh">
+            <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>
+          </button>
+          <button class="icon-btn small" id="waClear" aria-label="Clear all statuses from the list">
+            <svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>
+          </button>
+        </div>
+        <div class="wa-cleared hidden" id="waCleared">
+          <span id="waClearedText"></span>
+          <button class="link-btn" id="waShowCleared">Show</button>
+          <button class="link-btn hidden" id="waRestore">Restore all</button>
+        </div>
+        <div class="status-grid" id="waGrid"></div>
+        <div class="empty hidden" id="waEmpty">No statuses here yet. Open WhatsApp, watch some statuses, then come back — they show up for 24 hours.</div>
+        <div class="muted small center">Saved to Download/Husnexa/Status</div>
+      </div>
+    </section>
+
+    <!-- ============ QUEUE ============ -->
+    <section class="view" id="view-queue">
+      <div class="section-head">
+        <div class="muted" id="qSummary">Nothing in the queue</div>
+        <button class="btn small ghost" id="qClear">Clear finished</button>
+      </div>
+      <div class="list" id="qList"></div>
+      <div class="empty" id="qEmpty">Use <b>+ Queue</b> on the Download tab to line up several downloads. They run one after another, even while you use other apps.</div>
+    </section>
+
+    <!-- ============ HISTORY ============ -->
+    <section class="view" id="view-history">
+      <div class="section-head">
+        <div class="muted" id="hSummary">No downloads yet</div>
+        <button class="btn small ghost" id="hClear">Clear</button>
+      </div>
+      <div class="list" id="hList"></div>
+      <div class="empty" id="hEmpty">Your finished downloads show up here.</div>
+    </section>
+
+    <!-- ============ SETTINGS ============ -->
+    <section class="view" id="view-settings">
+      <div class="group-title">Downloads</div>
+      <div class="card group">
+        <label class="switch-row"><span>Turbo mode<small>Downloads several parts at once</small></span><input type="checkbox" id="setTurbo"><i></i></label>
+        <label class="switch-row"><span>Embed subtitles by default</span><input type="checkbox" id="setSubs"><i></i></label>
+        <label class="switch-row"><span>Embed title &amp; cover art by default</span><input type="checkbox" id="setMeta"><i></i></label>
+        <div class="setting-row">
+          <span>Video file type<small>MKV keeps every codec &amp; subtitle track</small></span>
+          <div class="seg seg-inline" id="containerSeg">
+            <button data-c="mp4" class="on">MP4</button>
+            <button data-c="mkv">MKV</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <span>Save folder<small id="setFolder">Download/Husnexa</small></span>
+          <button class="btn small ghost" id="setOpenFolder">Open</button>
+        </div>
+        <label class="switch-row"><span>Separate folder per app<small>Download/Husnexa/YouTube, /TikTok, /Instagram…</small></span><input type="checkbox" id="setPlatformFolders"><i></i></label>
+      </div>
+
+      <div class="group-title">Appearance</div>
+      <div class="card group">
+        <div class="seg" id="themeSeg">
+          <button data-theme="dark">Dark</button>
+          <button data-theme="light">Light</button>
+        </div>
+      </div>
+
+      <div class="group-title">Sign-in (private, 18+ &amp; members-only posts)</div>
+      <div class="card group">
+        <div class="muted small">Sign in on the site's own page. Your password goes only to that site.</div>
+        <div id="signinList"></div>
+        <label class="switch-row"><span>Use sign-in when a post needs it</span><input type="checkbox" id="setAutoCookies"><i></i></label>
+        <div class="setting-row">
+          <span>cookies.txt file<small id="setCookieState">Not imported</small></span>
+          <button class="btn small ghost" id="setCookieImport">Import</button>
+        </div>
+        <button class="btn small ghost hidden" id="setCookieOff">Remove imported cookies.txt</button>
+      </div>
+
+      <div class="group-title">Updates</div>
+      <div class="card group">
+        <div class="setting-row">
+          <span>Download engine (yt-dlp)<small id="setYtdlp">—</small></span>
+          <button class="btn small ghost" id="setCheck">Check</button>
+        </div>
+        <label class="switch-row"><span>Update engine automatically<small>Keeps YouTube, TikTok &amp; others working</small></span><input type="checkbox" id="setAutoEngine"><i></i></label>
+        <div class="muted small hidden" id="setUpdateMsg"></div>
+        <button class="btn primary hidden" id="setUpdate">Update engine</button>
+
+        <div class="hidden" id="appUpdateBox">
+          <div class="divider"></div>
+          <div class="setting-row">
+            <span>Husnexa app<small id="appUpdState">—</small></span>
+            <button class="btn small ghost" id="appUpdCheck">Check</button>
+          </div>
+          <div class="notes hidden" id="appUpdNotes"></div>
+          <div class="bar hidden" id="appUpdBar"><div class="bar-fill" id="appUpdFill"></div></div>
+          <button class="btn primary hidden" id="appUpdInstall">Download &amp; install</button>
+        </div>
+      </div>
+
+      <div class="group-title">Help</div>
+      <div class="card group">
+        <div class="setting-row">
+          <span>Something not working?<small>Share a problem report (versions and error logs, including the links that failed)</small></span>
+          <button class="btn small ghost" id="setDiag">Share</button>
+        </div>
+      </div>
+
+      <div class="about">
+        <img src="logo.png" alt="">
+        <div><b>Husnexa: Video &amp; Status Saver</b> <span id="appVersion"></span></div>
+        <div class="muted small">Crafted by M.Husnan · Built on yt-dlp &amp; FFmpeg</div>
+        <div class="muted small">Only download content you have the right to download.</div>
+      </div>
+    </section>
+  </main>
+
+  <div class="actionbar hidden" id="waBar">
+    <button class="btn primary grow big" id="waSaveAll">Save all</button>
+  </div>
+
+  <div class="actionbar hidden" id="actionBar">
+    <button class="btn ghost" id="queueAddBtn">+ Queue</button>
+    <button class="btn primary grow big" id="downloadBtn">Download</button>
+  </div>
+
+  <nav class="tabbar">
+    <button class="tab on" data-view="download">
+      <svg viewBox="0 0 24 24"><path d="M12 3v12m0 0-5-5m5 5 5-5M4 17v3h16v-3"/></svg><span>Download</span>
+    </button>
+    <button class="tab" data-view="status">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" stroke-dasharray="4 2.2"/><circle cx="12" cy="12" r="4"/></svg><span>Status</span>
+    </button>
+    <button class="tab" data-view="queue">
+      <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>Queue</span><b class="tab-badge hidden" id="qBadge">0</b>
+    </button>
+    <button class="tab" data-view="history">
+      <svg viewBox="0 0 24 24"><path d="M12 7v5l3 2M3 12a9 9 0 1 0 3-6.7M3 4v4h4"/></svg><span>History</span>
+    </button>
+    <button class="tab" data-view="settings">
+      <svg viewBox="0 0 24 24"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span>Settings</span><i class="dot hidden" id="settingsDot"></i>
+    </button>
+  </nav>
+
+  <div class="toast" id="toast"></div>
+
+  <div class="sheet-wrap" id="sheetWrap">
+    <div class="sheet">
+      <div class="sheet-text" id="sheetText"></div>
+      <div class="row">
+        <button class="btn ghost grow" id="sheetNo">Cancel</button>
+        <button class="btn danger grow" id="sheetYes">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
