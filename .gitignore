@@ -20,3 +20,7 @@ app/src/main/jniLibs/
 
 # Local design-review notes
 .unslop-anything/
+
+# Python bytecode cache (created automatically when the engine runs)
+__pycache__/
+*.pyc
