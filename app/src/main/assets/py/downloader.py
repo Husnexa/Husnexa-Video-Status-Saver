@@ -413,6 +413,11 @@ def log_error(message):
             f.write(f"[{datetime.now().isoformat(timespec='seconds')}] {message}\n")
     except Exception:
         pass
+    try:
+        # Also on stderr: on Android this ends up in engine.log and the system log.
+        print(f"[husnexa] {message}", file=sys.stderr, flush=True)
+    except Exception:
+        pass
 
 def save_history(history):
     """Atomically writes history.json (up to 50 items) so a crash never corrupts it."""
@@ -515,6 +520,7 @@ def extract_video_info(url, cookie_browser=None):
         # Offer only qualities that exist without a watermark (TikTok/Douyin), when there are any.
         formats = [f for f in formats if not is_watermarked(f)] or formats
         resolution_map = {}
+        h264_heights = set()
         duration = info.get('duration') or 0
 
         # Calculate best audio stream size to add to video-only DASH streams
@@ -557,6 +563,8 @@ def extract_video_info(url, cookie_browser=None):
 
                 fsize_str = format_bytes(fsize) if fsize else None
                 
+                if str(vcodec).startswith(('avc', 'h264')):
+                    h264_heights.add(height)
                 if height not in resolution_map or (fps and fps > resolution_map[height]['fps']):
                     resolution_map[height] = {
                         'height': height,
@@ -594,6 +602,9 @@ def extract_video_info(url, cookie_browser=None):
 
         sorted_heights = sorted(resolution_map.keys(), reverse=True)
         resolutions = [resolution_map[h] for h in sorted_heights]
+        # Which qualities already come as H.264 (play everywhere) and which need converting.
+        for r in resolutions:
+            r['h264'] = r['height'] in h264_heights
 
         # Estimated audio sizes based on duration
         audio_mp3_size = format_bytes(int(40000 * duration)) if duration else None
@@ -753,13 +764,162 @@ def video_format_opts(quality_option, container='mp4'):
     }
 
 
+# ---- "plays everywhere" MP4: H.264 video + AAC audio
+#
+# Sites often send their best quality as VP9 or AV1 (Facebook, YouTube 2K/4K). In an MP4 most
+# phone galleries show such a file as "unknown format" and WhatsApp refuses to send it. With
+# compatible=True a finished video that is not already H.264 + AAC/MP3 is converted, keeping
+# the resolution the user chose.
+PLAYABLE_VIDEO_CODECS = ('h264',)
+PLAYABLE_AUDIO_CODECS = ('aac', 'mp3')
+
+
+def probe_codecs(path, ffmpeg=None):
+    """(video codec, audio codec, duration in seconds) of a media file, read from ffmpeg -i."""
+    import subprocess
+    try:
+        out = subprocess.run([ffmpeg or get_ffmpeg_path(), '-hide_banner', '-i', path],
+                             capture_output=True, text=True, errors='replace', timeout=60).stderr
+    except Exception as e:
+        log_error(f"probe failed for {path}: {e}")
+        return None, None, 0.0
+    v = re.search(r'Stream #\S+.*?: Video: (\w+)', out)
+    a = re.search(r'Stream #\S+.*?: Audio: (\w+)', out)
+    d = re.search(r'Duration: (\d+):(\d+):([\d.]+)', out)
+    dur = int(d.group(1)) * 3600 + int(d.group(2)) * 60 + float(d.group(3)) if d else 0.0
+    return (v.group(1).lower() if v else None), (a.group(1).lower() if a else None), dur
+
+
+def needs_compat_convert(path, ffmpeg=None):
+    vcodec, acodec, _ = probe_codecs(path, ffmpeg)
+    if vcodec is None:
+        return False
+    return vcodec not in PLAYABLE_VIDEO_CODECS or (acodec is not None and acodec not in PLAYABLE_AUDIO_CODECS)
+
+
+def _video_size(path, ffmpeg):
+    """((width, height), fps) of the first video stream, or ((0, 0), 30.0)."""
+    import subprocess
+    try:
+        out = subprocess.run([ffmpeg, '-hide_banner', '-i', path], capture_output=True, text=True,
+                             errors='replace', timeout=60).stderr
+    except Exception:
+        return (0, 0), 30.0
+    m = re.search(r'Video: .*?(\d{2,5})x(\d{2,5})', out)
+    f = re.search(r'([\d.]+) fps', out)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0), float(f.group(1)) if f else 30.0
+
+
+def _run_ffmpeg(cmd, duration, progress_hook, cancel_event, tmp):
+    """Runs one ffmpeg conversion with progress. Returns (ok, last stderr lines)."""
+    import subprocess
+    import threading as _t
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace')
+    err_tail = []
+
+    def read_err():
+        for line in proc.stderr:
+            err_tail.append(line)
+            del err_tail[:-60]
+
+    _t.Thread(target=read_err, daemon=True).start()
+    last = 0.0
+    try:
+        for line in proc.stdout:
+            if cancel_event and cancel_event.is_set():
+                proc.kill()
+                raise yt_dlp.utils.DownloadCancelled("Download cancelled by user")
+            if line.startswith('out_time_us=') and duration > 0 and progress_hook:
+                try:
+                    pct = min(99.0, int(line.split('=', 1)[1]) / 1e6 / duration * 100)
+                except ValueError:
+                    continue
+                if pct - last >= 1:
+                    last = pct
+                    progress_hook({'status': 'converting', 'percent': pct})
+        code = proc.wait()
+    except BaseException:
+        proc.kill()
+        _remove_quietly(tmp)
+        raise
+    return code == 0 and os.path.isfile(tmp) and os.path.getsize(tmp) > 0, ''.join(err_tail)[-2500:]
+
+
+def _remove_quietly(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def make_compatible(path, ffmpeg=None, progress_hook=None, cancel_event=None):
+    """Converts path in place to an MP4 with H.264 video and AAC audio, if it is not one already.
+
+    Speed matters on phones, so the video is first encoded on the phone's own video chip
+    (MediaCodec, many times faster than software). If that chip is missing or fails, the
+    software encoder (libx264, superfast) takes over, so the download always ends with a
+    playable file. Returns the path of the playable file. Raises DownloadCancelled when cancelled.
+    """
+    ffmpeg = ffmpeg or get_ffmpeg_path()
+    vcodec, acodec, duration = probe_codecs(path, ffmpeg)
+    if vcodec is None:
+        return path
+    video_ok = vcodec in PLAYABLE_VIDEO_CODECS
+    audio_ok = acodec is None or acodec in PLAYABLE_AUDIO_CODECS
+    base, ext = os.path.splitext(path)
+    if video_ok and audio_ok and ext.lower() == '.mp4':
+        return path
+    tmp = base + '.converting.mp4'
+    head = [ffmpeg, '-hide_banner', '-nostdin', '-y']
+    inputs = ['-i', path, '-map', '0:v:0', '-map', '0:a:0?']
+    tail = (['-c:a', 'copy'] if audio_ok else ['-c:a', 'aac', '-b:a', '160k'])
+    tail += ['-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', tmp]
+
+    if video_ok:
+        attempts = [('copy', head + inputs + ['-c:v', 'copy'] + tail)]
+    else:
+        (w, h), fps = _video_size(path, ffmpeg)
+        # Bitrate for the hardware encoder (it has no quality setting): about what the site
+        # used for this size, with a floor so small videos stay sharp.
+        kbps = max(1500, min(20000, int(w * h * max(fps, 24) * 0.08 / 1000))) if w and h else 6000
+        attempts = [
+            ('phone chip', head + inputs + [
+                '-c:v', 'h264_mediacodec', '-ndk_codec', '1', '-pix_fmt', 'nv12',
+                '-b:v', f'{kbps}k', '-g', str(int(round(fps or 30)) * 2)] + tail),
+            ('software', head + inputs + [
+                '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23', '-pix_fmt', 'yuv420p',
+                '-profile:v', 'high', '-level', '4.1'] + tail),
+        ]
+
+    errors = []
+    for name, cmd in attempts:
+        log_error(f"converting to H.264/AAC ({vcodec}/{acodec}) with {name}: {os.path.basename(path)}")
+        ok, err = _run_ffmpeg(cmd, duration, progress_hook, cancel_event, tmp)
+        if ok and probe_codecs(tmp, ffmpeg)[0] in PLAYABLE_VIDEO_CODECS:
+            log_error(f"conversion done with {name}")
+            break
+        _remove_quietly(tmp)
+        errors.append(f"{name}: {err}")
+        log_error(f"{name} could not convert, trying the next way: {err[-2500:]}")
+    else:
+        log_error("conversion failed: " + ' | '.join(errors)[-1500:])
+        raise RuntimeError("Couldn't convert the video to a format every phone plays. Please try again.")
+
+    final = base + '.mp4'
+    os.replace(tmp, final)
+    if os.path.abspath(final) != os.path.abspath(path):
+        _remove_quietly(path)
+    return final
+
+
 def download_media(url, media_type, quality_option, output_path, progress_hook=None,
                    turbo_threads=8, cancel_event=None, pause_event=None,
                    clip_start=None, clip_end=None, embed_subtitles=False,
                    embed_metadata=False, cookie_browser=None, cookie_file=None,
-                   container='mp4', platform_folder=False):
+                   container='mp4', platform_folder=False, compatible=False):
     """
     Downloads media across any supported site:
+    - compatible: for MP4 video, convert to H.264 + AAC when the site sent another codec
     - media_type: 'video' or 'audio'
     - quality_option: height int (e.g. 1080), 'best', or 'MP3'/'M4A'/'WAV' for audio
     - turbo_threads: number of parallel fragment download threads (default 8x)
@@ -927,6 +1087,9 @@ def download_media(url, media_type, quality_option, output_path, progress_hook=N
                 if final_file:
                     break
 
+        if compatible and media_type == 'video' and container == 'mp4' and final_file:
+            final_file = make_compatible(final_file, ffmpeg_exe, progress_hook, cancel_event)
+
         file_size = None
         if final_file:
             try:
@@ -985,7 +1148,7 @@ def download_bulk_queue(items, media_type, quality_option, output_path,
                         pause_event=None, turbo_threads=8, cookie_browser=None,
                         embed_subtitles=False, embed_metadata=False,
                         auto_cookies=True, on_cookie_retry=None,
-                        container='mp4', platform_folder=False):
+                        container='mp4', platform_folder=False, compatible=False):
     """
     Sequentially downloads a batch of items from any mix of platforms with optional Turbo acceleration.
     """
@@ -1021,6 +1184,7 @@ def download_bulk_queue(items, media_type, quality_option, output_path,
                     embed_metadata=embed_metadata,
                     cookie_browser=source,
                     container=container,
+                    compatible=compatible,
                     # The list knows the real site even when the item link is a raw media file.
                     platform_folder=(item.get('platform') or True) if platform_folder else False,
                 ),

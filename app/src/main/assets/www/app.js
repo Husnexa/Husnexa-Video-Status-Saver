@@ -1035,7 +1035,7 @@
   window.addEventListener('pywebviewready', async () => {
     try {
       state.settings = (await api.get_settings()) || {};
-      applyTheme(state.settings.theme === 'light' ? 'light' : 'dark');
+      applyTheme(state.settings.theme === 'dark' ? 'dark' : 'light');
     } catch (e) {}
     try {
       const v = await api.get_versions();

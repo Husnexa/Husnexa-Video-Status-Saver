@@ -129,7 +129,7 @@ class AndroidApi:
         sfile = os.path.join(updater.get_local_appdata_dir(), "settings.json")
         defaults = {
             "download_dir": self.get_default_download_dir(),
-            "theme": "dark",
+            "theme": "light",
             "turbo_enabled": True,
             "cookie_browser": "none",
             "auto_cookies": True,
@@ -186,8 +186,12 @@ class AndroidApi:
         """Container and folder options for downloader.download_media, from the saved settings."""
         s = settings or self.get_settings()
         container = str(s.get("container") or "mp4").lower()
+        container = container if container in downloader.VIDEO_CONTAINERS else "mp4"
         return {
-            "container": container if container in downloader.VIDEO_CONTAINERS else "mp4",
+            "container": container,
+            # Every MP4 is made playable everywhere: a VP9/AV1 video is converted to H.264 + AAC
+            # so phone galleries show it and WhatsApp sends it. MKV keeps the original streams.
+            "compatible": container == "mp4",
             "platform_folder": bool(s.get("platform_folders")),
         }
 
@@ -291,6 +295,11 @@ class AndroidApi:
                     f"{json.dumps(down_mb)}, {json.dumps(total_mb)}, {label});",
                     key="progress",
                 )
+            elif status == "converting":
+                # Converting to H.264 so the file plays on every phone and on WhatsApp.
+                pct = float(d.get("percent") or 0)
+                self._js(f"window.update_progress({pct:.1f}, '', '', '', '', "
+                         "'Converting so it plays on every phone…');", key="progress")
             elif status == "finished" and single:
                 self._js("window.update_progress(100, '', '', '', '', 'Processing & Finalizing...');", key="progress")
 
@@ -403,6 +412,9 @@ class AndroidApi:
             if title and not state["named"]:
                 state["named"] = True
                 self._queue.update(job["id"], title=title)
+            if d.get("status") == "converting":
+                self._queue.update(job["id"], percent=round(float(d.get("percent") or 0), 1),
+                                   size="Converting for all phones", speed="", eta="")
             if d.get("status") == "downloading":
                 now = time.monotonic()
                 if now - state["last"] >= 0.6:

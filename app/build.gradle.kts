@@ -16,8 +16,8 @@ android {
         applicationId = "com.husnexa.downloader"
         minSdk = 24
         targetSdk = 36
-        versionCode = 14
-        versionName = "1.5.1"
+        versionCode = 15
+        versionName = "1.5.2"
         ndk { abiFilters += targetAbi }
     }
 

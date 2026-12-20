@@ -94,7 +94,7 @@ class MainActivity : ComponentActivity(), Engine.Listener {
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
-        SystemBars.edgeToEdge(this)
+        SystemBars.edgeToEdge(this, light = true)
         super.onCreate(savedInstanceState)
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
 
@@ -109,7 +109,7 @@ class MainActivity : ComponentActivity(), Engine.Listener {
             .build()
 
         webView = WebView(this).apply {
-            setBackgroundColor(0xFF070A12.toInt())
+            setBackgroundColor(SystemBars.LIGHT_BG)
             overScrollMode = WebView.OVER_SCROLL_NEVER
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
@@ -137,7 +137,7 @@ class MainActivity : ComponentActivity(), Engine.Listener {
             }
         }
         root = android.widget.FrameLayout(this).apply {
-            setBackgroundColor(SystemBars.DARK_BG)
+            setBackgroundColor(SystemBars.LIGHT_BG)
             addView(webView)
         }
         setContentView(root)
