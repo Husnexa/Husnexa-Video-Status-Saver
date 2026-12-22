@@ -12,6 +12,8 @@ and save WhatsApp statuses — in full quality, without watermarks.**
 ![Android 7.0+](https://img.shields.io/badge/Android-7.0%2B-3ddc84?logo=android&logoColor=white)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-555)](LICENSE)
 
+<img src="docs/screenshots/demo.gif" alt="Video and Status Saver demo" width="320">
+
 </div>
 
 ## Download
