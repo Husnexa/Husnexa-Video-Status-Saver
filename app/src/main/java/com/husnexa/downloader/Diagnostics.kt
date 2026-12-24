@@ -34,8 +34,15 @@ object Diagnostics {
             appendLine()
             appendLine("== Engine output (engine.log) ==")
             appendLine(tail(File(data, "engine.log"), 80))
-        }.take(60_000)
+        }.let(::scrub).take(60_000)
     }
+
+    /** Leaves out what would show which videos the user downloaded: links, ids and file names. */
+    private fun scrub(text: String): String = text
+        .replace(Regex("""(https?://[^\s/?#"'<>]+)[^\s"'<>]*"""), "$1/…")
+        .replace(Regex("""(\[(?!husnexa)[\w:+-]+]) [^\s:]+:"""), "$1 …:")
+        .replace(Regex("""(with [\w ]+: ).+\.(mp4|mkv|webm|mov)"""), "$1<file>")
+        .replace(Regex("""/(storage|sdcard|data)/[^\n]*?\.(mp4|mkv|webm|m4a|mp3|wav|part|jpg|png|vtt)\b"""), "<file>")
 
     fun shareIntent(text: String): Intent = Intent.createChooser(
         Intent(Intent.ACTION_SEND).setType("text/plain")

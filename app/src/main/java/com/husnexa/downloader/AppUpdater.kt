@@ -22,6 +22,9 @@ import java.net.URL
  */
 object AppUpdater {
 
+    /** The name every release's APK has. */
+    private const val ASSET_NAME = "Husnexa-Video-Status-Saver.apk"
+
     @Volatile private var lastCheck: JSONObject? = null
 
     private fun get(url: String): String {
@@ -31,6 +34,23 @@ object AppUpdater {
         conn.setRequestProperty("Accept", "application/vnd.github+json")
         conn.setRequestProperty("User-Agent", "Husnexa-Android")
         return conn.inputStream.bufferedReader().use { it.readText() }
+    }
+
+    /**
+     * The newest release's tag, read from where github.com/…/releases/latest leads. Unlike the
+     * API this has no hourly limit, which many phones behind one mobile network quickly use up.
+     */
+    fun latestTag(repo: String): String {
+        val conn = URL("https://github.com/$repo/releases/latest").openConnection() as HttpURLConnection
+        conn.connectTimeout = 8000
+        conn.readTimeout = 8000
+        conn.instanceFollowRedirects = false
+        conn.setRequestProperty("User-Agent", "Husnexa-Android")
+        try {
+            return conn.getHeaderField("Location").orEmpty().substringAfter("/releases/tag/", "")
+        } finally {
+            conn.disconnect()
+        }
     }
 
     fun versionOf(tag: String): String = Regex("""\d+(\.\d+)*""").find(tag)?.value ?: ""
@@ -72,7 +92,20 @@ object AppUpdater {
             lastCheck = result
             result
         } catch (e: Exception) {
-            result.put("error", "Couldn't reach GitHub")
+            try {
+                val repo = BuildConfig.UPDATE_REPO
+                val latest = versionOf(latestTag(repo))
+                check(latest.isNotEmpty())
+                result.put("latest", latest)
+                    .put("update_available", isNewer(latest, current))
+                    .put("asset_url", "https://github.com/$repo/releases/latest/download/$ASSET_NAME")
+                    .put("asset_name", ASSET_NAME)
+                    .put("html_url", "https://github.com/$repo/releases/latest")
+                lastCheck = result
+                result
+            } catch (e: Exception) {
+                result.put("error", "Couldn't reach GitHub")
+            }
         }
     }
 
@@ -83,8 +116,11 @@ object AppUpdater {
         if (!info.optBoolean("update_available") || url.isEmpty()) return JSONObject().put("error", "No update to download.")
         val expected = info.optLong("size_bytes")
         val dir = File(ctx.cacheDir, "updates").apply { mkdirs() }
-        dir.listFiles()?.forEach { it.delete() }
         val out = File(dir, "Husnexa-${info.optString("latest")}.apk")
+        // Already downloaded, e.g. before Android asked for the "install apps" permission.
+        if (expected > 0 && out.length() == expected) return JSONObject().put("success", true).put("file_path", out.absolutePath)
+        dir.listFiles()?.forEach { if (it != out) it.delete() }
+        val part = File(dir, "update.part")
         return try {
             val conn = URL(url).openConnection() as HttpURLConnection
             conn.connectTimeout = 10000
@@ -92,10 +128,14 @@ object AppUpdater {
             conn.instanceFollowRedirects = true
             conn.setRequestProperty("User-Agent", "Husnexa-Android")
             val total = conn.contentLengthLong.takeIf { it > 0 } ?: expected
+            if (total > 0 && out.length() == total) {
+                conn.disconnect()
+                return JSONObject().put("success", true).put("file_path", out.absolutePath)
+            }
             var done = 0L
             var lastPct = -1
             conn.inputStream.use { input ->
-                out.outputStream().use { output ->
+                part.outputStream().use { output ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
                         val n = input.read(buf)
@@ -110,13 +150,14 @@ object AppUpdater {
                     }
                 }
             }
-            if (expected > 0 && out.length() != expected) {
-                out.delete()
+            out.delete()
+            if (total > 0 && part.length() != total || expected > 0 && part.length() != expected || !part.renameTo(out)) {
+                part.delete()
                 return JSONObject().put("error", "The download was incomplete. Please try again.")
             }
             JSONObject().put("success", true).put("file_path", out.absolutePath)
         } catch (e: Exception) {
-            out.delete()
+            part.delete()
             JSONObject().put("error", "Download failed: ${e.message ?: "network error"}")
         }
     }

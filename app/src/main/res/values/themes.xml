@@ -7,6 +7,6 @@
         <item name="android:colorPrimary">@color/accent</item>
         <item name="android:colorAccent">@color/accent</item>
     </style>
-    <color name="bg">#EEF2F9</color>
-    <color name="accent">#06B6D4</color>
+    <color name="bg">#CDD9E8</color>
+    <color name="accent">#1259C3</color>
 </resources>

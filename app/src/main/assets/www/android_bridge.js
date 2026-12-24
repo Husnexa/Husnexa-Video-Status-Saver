@@ -4,7 +4,9 @@
 (function () {
   'use strict';
   const pending = new Map();
-  let nextId = 1;
+  // Ids start somewhere else each time the page loads, so a late answer to a call made before a
+  // reload can't be taken for the answer to a new one.
+  let nextId = 1 + Math.floor(Math.random() * 2000000) * 1000;
 
   function call(method, args) {
     return new Promise((resolve) => {
@@ -40,7 +42,7 @@
   // Called by Kotlin once the Python engine is running.
   let readyFired = false;
   window.__hxReady = function () {
-    if (readyFired) return;
+    if (readyFired) { window.dispatchEvent(new Event('hxengineready')); return; } // it was restarted
     readyFired = true;
     const fire = () => window.dispatchEvent(new Event('pywebviewready'));
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => setTimeout(fire, 0));

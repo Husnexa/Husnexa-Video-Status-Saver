@@ -61,13 +61,14 @@ while the download engine sets itself up.
 </tr>
 </table>
 
-<sub>Video titles, creators and thumbnails are blurred. The Status Saver screenshot shows sample status images.</sub>
+<sub>The film shown is [Caminandes 3: Llamigos](https://www.youtube.com/watch?v=SkVqJ1SGeL0), © Blender Foundation, Creative Commons Attribution. The status images are samples, and the waiting times are cut from the demo.</sub>
 
 ## Features
 
 - **Share → Husnexa** from YouTube, TikTok, Instagram, Snapchat or any app, or paste a link
 - **1000+ sites**, powered by [yt-dlp](https://github.com/yt-dlp/yt-dlp)
-- **Full quality up to 8K**: exactly the resolution you pick, and the video is saved as the site sent it (no re-encoding)
+- **Quality up to 8K**: exactly the resolution you pick
+- **MP4s that play everywhere**: when a site sends a format phones and WhatsApp can't play, the app converts it (H.264 + AAC). Choose MKV in Settings to keep every video exactly as the site sent it
 - **No watermark** on TikTok and Snapchat videos
 - **Video (MP4 or MKV) or audio (MP3, M4A, WAV)**, clip a part, embed subtitles and cover art
 - **Playlists and many links at once**, plus a **queue** that keeps downloading in the background
@@ -76,7 +77,7 @@ while the download engine sets itself up.
 - **Updates itself:** the download engine stays current on its own, and new app versions
   are offered in the app the moment they are released here
 - Saves to **Download/Husnexa**, optionally one folder per site
-- Light and dark theme
+- Light and dark theme, the same look as [Husnexa Media Downloader](https://github.com/Husnexa/Husnexa-Media-Downloader) for Windows
 
 ## Updates
 

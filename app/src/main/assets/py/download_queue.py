@@ -1,6 +1,7 @@
 """Background download queue that runs one job at a time."""
 import re
 import threading
+import time
 import uuid
 
 MAX_URL_LENGTH = 2048
@@ -21,7 +22,7 @@ def normalize_request(url, media_type="video", quality="best"):
             raise ValueError("Unsupported audio format.")
     elif media_type == "video":
         quality = str(quality or "best").lower()
-        if quality != "best" and not quality.isdigit():
+        if quality != "best" and not re.fullmatch(r"\d+p?", quality):
             raise ValueError("Unsupported video quality.")
     else:
         raise ValueError("Unsupported media type.")
@@ -32,7 +33,8 @@ class DownloadQueue:
     """Runs queued jobs on a daemon thread, holding gate for the length of each job.
 
     run_job takes a job dict and returns the download result dict.
-    on_change takes the list of public job dicts after every state change.
+    on_change takes the list of public job dicts after a change. Changes that come close together
+    (adding a whole playlist, progress) are sent as one, and the newest state is always sent.
     """
 
     def __init__(self, run_job, on_change=None, gate=None):
@@ -41,7 +43,9 @@ class DownloadQueue:
         self._gate = gate or threading.Lock()
         self._jobs = []
         self._wake = threading.Condition()
+        self._dirty = threading.Event()
         threading.Thread(target=self._worker, daemon=True).start()
+        threading.Thread(target=self._notifier, daemon=True).start()
 
     def add(self, url, media_type="video", quality="best", title=None, options=None, thumbnail=""):
         """Queues a job. A matching job that is still pending is returned instead of a duplicate."""
@@ -65,6 +69,8 @@ class DownloadQueue:
                 "speed": "",
                 "eta": "",
                 "size": "",
+                "converting": False,
+                "note": "",
                 "options": options or {},
             }
             self._jobs.append(job)
@@ -107,11 +113,18 @@ class DownloadQueue:
         return {k: v for k, v in job.items() if k != "options"}
 
     def _changed(self):
-        if self._on_change:
-            try:
-                self._on_change(self.snapshot())
-            except Exception:
-                pass
+        self._dirty.set()
+
+    def _notifier(self):
+        while True:
+            self._dirty.wait()
+            self._dirty.clear()
+            if self._on_change:
+                try:
+                    self._on_change(self.snapshot())
+                except Exception:
+                    pass
+            time.sleep(0.2)
 
     def _next_job(self):
         return next((j for j in self._jobs if j["status"] == "queued"), None)
@@ -147,7 +160,7 @@ class DownloadQueue:
             fields.update(status="failed", error=str(result["error"]))
         else:
             fields["status"] = "done"
-            fields.update(percent=100, speed="", eta="")
+            fields.update(percent=100, speed="", eta="", note=str(result.get("note") or ""))
         if result.get("title"):
             fields["title"] = result["title"]
         with self._wake:

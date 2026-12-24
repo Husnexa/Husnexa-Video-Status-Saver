@@ -12,6 +12,7 @@ Anything else the engine prints goes to stderr, so it can never break the protoc
 """
 import json
 import os
+import signal
 import sys
 import threading
 import traceback
@@ -35,6 +36,12 @@ def send(message):
 def main():
     import android_api
 
+    # A conversion is a separate FFmpeg process: stop it too when the app stops the engine.
+    def stop(*_):
+        android_api.downloader.kill_children()
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
     api = android_api.AndroidApi(send)
     send({"type": "event", "name": "ready", "value": android_api.engine_info()})
 
@@ -60,6 +67,7 @@ def main():
         except ValueError:
             continue
         threading.Thread(target=handle, args=(request,), daemon=True).start()
+    stop()   # stdin closed: the app is gone
 
 
 if __name__ == "__main__":

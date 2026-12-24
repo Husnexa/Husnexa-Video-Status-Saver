@@ -103,12 +103,23 @@ object SignIn {
         rebuild()
     }
 
-    /** Writes cookies.txt from the imported file plus every in-app sign-in. Returns true if it has any cookies. */
-    fun rebuild(): Boolean {
-        // An older version kept the imported file directly as cookies.txt: keep it as the imported one.
+    /**
+     * An old version kept the imported file directly as cookies.txt: keep it as the imported one.
+     * Runs once per install, at start-up. Doing this on every rebuild brought a signed-out
+     * session back.
+     */
+    fun migrate() {
+        val done = File(Engine.dataDir, "signin_migrated")
+        if (done.exists()) return
         if (!importedFile.exists() && combinedFile.isFile && dir.list().isNullOrEmpty()) {
             combinedFile.copyTo(importedFile, overwrite = true)
         }
+        done.createNewFile()
+    }
+
+    /** Writes cookies.txt from the imported file plus every in-app sign-in. Returns true if it has any cookies. */
+    @Synchronized
+    fun rebuild(): Boolean {
         val body = StringBuilder()
         val sources = listOf(importedFile) + (dir.listFiles()?.sortedBy { it.name } ?: emptyList())
         for (f in sources) {

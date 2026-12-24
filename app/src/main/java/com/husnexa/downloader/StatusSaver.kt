@@ -1,5 +1,8 @@
 package com.husnexa.downloader
 
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -67,7 +70,8 @@ object StatusSaver {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("tree_${app.id}", null)?.let(Uri::parse)
 
     fun hasAccess(ctx: Context, app: App): Boolean {
-        if (!useTree) return true
+        if (!useTree) return ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED
         val tree = savedTree(ctx, app) ?: return false
         // A folder picked before the stricter check (e.g. WhatsApp/Media) must be picked again.
         if (!isStatusesTree(app, DocumentsContract.getTreeDocumentId(tree))) return false

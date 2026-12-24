@@ -12,6 +12,7 @@ first, and the shared copy is only used when no clean one exists.
 """
 import json
 import re
+import time
 from urllib.parse import urlparse
 
 from yt_dlp.extractor.common import InfoExtractor
@@ -39,6 +40,33 @@ def clean_rendition_url(url):
 SNAPCHAT_HOST_RE = re.compile(r'(^|\.)snapchat\.com$')
 # Snapchat's media CDN; its file names end in odd "extensions" like .IRZXSOY.
 SNAPCHAT_CDN_RE = re.compile(r'(^|\.)sc-cdn\.net$')
+
+
+# Snapchat serves its pages to browsers only, and not to very old ones (HTTP 403).
+REFUSED = ("Snapchat refused to open this link on this phone. This is not a problem with your internet. "
+           "Update “Android System WebView” in the Play Store, then try again.")
+
+
+# Set by the Android app: opens a page in the phone's own browser and returns
+# (HTTP status, final address, HTML), or None when that is not possible.
+open_page = None
+_PAGE_KEPT_S = 600
+_pages = {}
+
+
+def _browser_page(url):
+    """The page as the phone's browser shows it. Kept for a while: a download follows its analysis."""
+    if not open_page:
+        return None
+    now = time.monotonic()
+    for old in [key for key, (when, _) in list(_pages.items()) if now - when > _PAGE_KEPT_S]:
+        _pages.pop(old, None)
+    if url not in _pages:
+        page = open_page(url)
+        if not page or page[0] != 200:
+            return page
+        _pages[url] = (now, page)
+    return _pages[url][1]
 
 
 def is_snapchat(url):
@@ -73,8 +101,15 @@ class HusnexaSnapchatIE(InfoExtractor):
                 'formats': self._media_formats(url, video_id),
             }
 
-        webpage, urlh = self._download_webpage_handle(url, 'snapchat', 'Downloading Snapchat page')
-        final_url = urlh.url
+        page = _browser_page(url)
+        if page:
+            status, final_url, webpage = page
+        else:
+            webpage, urlh = self._download_webpage_handle(
+                url, 'snapchat', 'Downloading Snapchat page', expected_status=403)
+            status, final_url = urlh.status, urlh.url
+        if status == 403:
+            raise ExtractorError(REFUSED, expected=True)
         path = urlparse(final_url).path
 
         # One Spotlight video: /spotlight/<id> or /@user/spotlight/<id>
@@ -86,6 +121,8 @@ class HusnexaSnapchatIE(InfoExtractor):
         props = traverse_obj(data, ('props', 'pageProps')) or {}
         if props:
             return self._profile(props, final_url)
+        if is_snapchat_profile(final_url):
+            return self._profile_page(webpage, final_url)
 
         # Anything else with a single video on it (e.g. a story snap page).
         return self._spotlight(webpage, final_url)
@@ -170,6 +207,95 @@ class HusnexaSnapchatIE(InfoExtractor):
 
     # ---------------------------------------------------------------- profile
 
+    @staticmethod
+    def _page_rows(webpage):
+        """The data in a page: rows of JSON, sent in pieces through self.__next_f.push([1,"..."])."""
+        text = ''
+        for piece in re.findall(r'self\.__next_f\.push\(\[1,("(?:[^"\\]|\\.)*")\]\)', webpage):
+            try:
+                text += json.loads(piece)
+            except ValueError:
+                continue
+        rows, decoder = {}, json.JSONDecoder()
+        for m in re.finditer(r'^([0-9a-f]+):(?=[\[{])', text, re.M):
+            try:
+                rows[m.group(1)] = decoder.raw_decode(text, m.end())[0]
+            except ValueError:
+                continue
+        return rows
+
+    @staticmethod
+    def _follow(rows, value):
+        """A value that points at another place in the page, like "$22:0:props:entry:playback"."""
+        if not (isinstance(value, str) and re.match(r'^\$[0-9a-f]+(:|$)', value)):
+            return value
+        row, *path = value[1:].split(':')
+        found = rows.get(row)
+        for key in path:
+            if isinstance(found, list):
+                # A React element is ["$", type, key, props].
+                index = 3 if key == 'props' else int_or_none(key)
+                found = found[index] if index is not None and index < len(found) else None
+            else:
+                found = found.get(key) if isinstance(found, dict) else None
+        return found
+
+    def _profile_page(self, webpage, url):
+        """A profile on Snapchat's current pages, which have no __NEXT_DATA__."""
+        username = urlparse(url).path.strip('/').split('/')[-1].lstrip('@')
+        display = username
+        listed = []
+        for raw in re.findall(r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>', webpage, re.S):
+            try:
+                ld = json.loads(raw)
+            except ValueError:
+                continue
+            for item in ld if isinstance(ld, list) else [ld]:
+                if not isinstance(item, dict):
+                    continue
+                if item.get('@type') == 'ProfilePage':
+                    display = traverse_obj(item, ('mainEntity', 'name', {str})) or display
+                elif item.get('@type') == 'VideoObject':
+                    listed.append(('Spotlight', item.get('contentUrl'), None, None))
+
+        rows = self._page_rows(webpage)
+        snaps = []
+
+        def walk(node):
+            if isinstance(node, list):
+                for child in node:
+                    walk(child)
+                return
+            if not isinstance(node, dict):
+                return
+            tile = self._follow(rows, node.get('tile'))
+            playback = self._follow(rows, node.get('playback'))
+            if isinstance(tile, dict) and isinstance(playback, dict):
+                # The page also shows videos of other people.
+                owner = re.match(r'/@([^/]+)', str(tile.get('href') or ''))
+                if owner and owner.group(1).lower() != username.lower():
+                    return
+                when = int_or_none(node.get('postedAtMs'), 1000)
+                video = self._follow(rows, playback.get('video'))
+                if isinstance(video, dict):
+                    snaps.append(('Spotlight', video.get('videoUrl'), video.get('posterUrl'), when))
+                group = 'Story' if tile.get('contentType') == 'live_story' else str(playback.get('title') or 'Highlight')
+                sequence = self._follow(rows, playback.get('sequence'))
+                items = self._follow(rows, sequence.get('items')) if isinstance(sequence, dict) else None
+                for item in items if isinstance(items, list) else []:
+                    item = self._follow(rows, item)
+                    if isinstance(item, dict) and item.get('kind') == 'video':
+                        snaps.append((group, item.get('src'), item.get('posterSrc'), when))
+                return
+            for child in node.values():
+                walk(child)
+
+        for row in rows.values():
+            walk(row)
+        # The story first: it is gone after 24 hours.
+        snaps.sort(key=lambda snap: snap[0] != 'Story')
+        return self._profile_result(username, display, snaps or listed)
+
     def _profile(self, props, url):
         username = (traverse_obj(props, ('userProfile', 'publicProfileInfo', 'username'),
                                  ('userProfile', 'userInfo', 'username'), get_all=False)
@@ -187,26 +313,32 @@ class HusnexaSnapchatIE(InfoExtractor):
         for hl in props.get('spotlightHighlights') or []:
             groups.append(('Spotlight', hl.get('snapList') or []))
 
+        snaps = [(
+            group, traverse_obj(snap, ('snapUrls', 'mediaUrl')),
+            traverse_obj(snap, ('snapUrls', 'mediaPreviewUrl', 'value')),
+            int_or_none(traverse_obj(snap, ('timestampInSec', 'value'))),
+        ) for group, items in groups for snap in items if snap.get('snapMediaType') == 1]  # 1 = video, 0 = photo
+        return self._profile_result(username, display, snaps)
+
+    def _profile_result(self, username, display, snaps):
+        """The playlist for (group, video link, picture link, time) of each video, each video once."""
         entries, seen = [], set()
-        for group, snaps in groups:
-            for snap in snaps:
-                if snap.get('snapMediaType') != 1:  # 1 = video, 0 = photo
-                    continue
-                media_url = url_or_none(traverse_obj(snap, ('snapUrls', 'mediaUrl')))
-                if not media_url or media_url in seen:
-                    continue
-                seen.add(media_url)
-                n = len(entries) + 1
-                entries.append({
-                    'id': f'{username}-{self._generic_id(media_url)}',
-                    'title': f'{display} · {group} {n}',
-                    'url': media_url,
-                    'ext': 'mp4',
-                    'thumbnail': url_or_none(traverse_obj(snap, ('snapUrls', 'mediaPreviewUrl', 'value'))),
-                    'timestamp': int_or_none(traverse_obj(snap, ('timestampInSec', 'value'))),
-                    'uploader': display,
-                    'format_note': 'original, no watermark',
-                })
+        for group, media_url, picture, when in snaps:
+            media_url = url_or_none(media_url)
+            video_id = media_url and self._generic_id(media_url)
+            if not media_url or video_id in seen:
+                continue
+            seen.add(video_id)
+            entries.append({
+                'id': f'{username}-{video_id}',
+                'title': f'{display} · {group} {len(entries) + 1}',
+                'url': media_url,
+                'ext': 'mp4',
+                'thumbnail': url_or_none(picture),
+                'timestamp': when,
+                'uploader': display,
+                'format_note': 'original, no watermark',
+            })
         if not entries:
             raise ExtractorError(
                 f'{display} has no public videos on Snapchat right now. Stories disappear after 24 hours.',

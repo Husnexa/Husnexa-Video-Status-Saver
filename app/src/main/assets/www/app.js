@@ -6,6 +6,17 @@
   const api = window.pywebview.api;
   const URL_RE = /https?:\/\/[^\s<>"]+/g;
 
+  // Old WebViews ignore "gap" between flex items; app.css then uses margins (.no-gap).
+  (function () {
+    const box = document.createElement('div');
+    box.style.cssText = 'position:absolute;visibility:hidden;display:flex;flex-direction:column;row-gap:1px';
+    box.appendChild(document.createElement('div'));
+    box.appendChild(document.createElement('div'));
+    document.body.appendChild(box);
+    if (box.scrollHeight !== 1) document.documentElement.classList.add('no-gap');
+    document.body.removeChild(box);
+  })();
+
   const state = {
     view: 'download',
     settings: {},
@@ -21,6 +32,7 @@
     lastDismissedClip: '',
     announced: new Set(),
     queueActive: false,
+    ready: false,        // the engine has started
   };
 
   // ------------------------------------------------------------ helpers
@@ -170,7 +182,9 @@
     show($('emptyHint'), false);
     show($('busyCard'), true);
     const batch = urls.length > 1 || isPlaylistUrl(urls[0]);
-    $('busyText').textContent = batch ? 'Reading the playlist…' : 'Reading the link…';
+    const reading = batch ? 'Reading the playlist…' : 'Reading the link…';
+    $('busyText').textContent = state.ready ? reading : 'Getting the app ready — this takes a moment the first time…';
+    if (!state.ready) window.addEventListener('pywebviewready', () => { if (token === analyzeToken) $('busyText').textContent = reading; }, { once: true });
     $('analyzeBtn').disabled = true;
     try {
       const res = batch ? await api.analyze_bulk(text) : await api.analyze_url(urls[0]);
@@ -234,7 +248,7 @@
     $('optSubs').checked = !!state.settings.embed_subtitles;
     $('optMeta').checked = !!state.settings.embed_metadata;
     const res = data.resolutions || [];
-    state.quality = res.length ? String(pickDefaultHeight(res)) : 'best';
+    state.quality = res.length ? String(pickDefaultHeight(res, data.duration_seconds || 0)) : 'best';
     // Only switch to audio for real audio-only links (SoundCloud etc.), not videos of unknown size.
     setType(res.length || data.has_video !== false ? state.type : 'audio');
     show($('resultCard'), true);
@@ -242,9 +256,24 @@
     updateActionBar();
   }
 
-  // Default to the highest quality the site offers (the full original).
-  function pickDefaultHeight(res) {
-    return Math.max(...res.map((r) => r.height));
+  // The quality's usual name comes from the short side: a vertical 1080x1920 video is "1080p".
+  const shortSide = (r) => (r.width ? Math.min(r.width, r.height) : r.height);
+  // MP4s that don't come as H.264 are converted on the phone, which takes time.
+  const needsConverting = (r) => !r.h264 && (state.settings.container || 'mp4') !== 'mkv';
+
+  // Default: the best quality up to 1080p. 2K, 4K and 8K must be converted for a long time, so
+  // they are only used when chosen. A long video starts at one that needs no converting, if it is HD.
+  function pickDefaultHeight(res, seconds) {
+    const top = (list) => Math.max(...list.map((r) => r.height));
+    const usual = res.filter((r) => shortSide(r) <= 1080);
+    if (!usual.length) return Math.min(...res.map((r) => r.height));
+    if (seconds > 300 && needsConverting(usual.find((r) => r.height === top(usual)))) {
+      const ready = usual.filter((r) => !needsConverting(r) && shortSide(r) >= 720);
+      if (ready.length) return top(ready);
+      const hd = usual.filter((r) => shortSide(r) <= 720);
+      if (hd.length) return top(hd);
+    }
+    return top(usual);
   }
 
   function setType(type) {
@@ -260,12 +289,12 @@
     let chips;
     if (state.type === 'video') {
       chips = (d.resolutions || []).map((r) => {
-        // Name the quality by the short side, so a vertical 1080x1920 video reads "1080p".
-        const p = r.width ? Math.min(r.width, r.height) : r.height;
+        const p = shortSide(r);
         return {
         value: String(r.height),
         label: p >= 4320 ? '8K' : p >= 2880 ? '5K' : p >= 2160 ? '4K' : p >= 1440 ? '2K' : p + 'p',
         sub: [r.fps >= 50 ? Math.round(r.fps) + 'fps' : '', r.filesize_str || ''].filter(Boolean).join(' · ') || ' ',
+        slow: p > 1080 && needsConverting(r),
         };
       });
       if (!chips.length) chips = [{ value: 'best', label: 'Original', sub: 'Best available' }];
@@ -282,7 +311,7 @@
     }
     const selected = state.type === 'video' ? state.quality : state.audio;
     $('qualityGrid').innerHTML = chips.map((c) =>
-      `<button class="q${c.value === selected ? ' on' : ''}" data-v="${esc(c.value)}"><b>${esc(c.label)}</b><span>${esc(c.sub)}</span></button>`
+      `<button class="q${c.value === selected ? ' on' : ''}" data-v="${esc(c.value)}"><b>${esc(c.label)}</b><span>${esc(c.sub)}</span>${c.slow ? '<span>Slow to convert</span>' : ''}</button>`
     ).join('');
   }
   $('qualityGrid').addEventListener('click', (e) => {
@@ -373,9 +402,18 @@
 
   $('downloadBtn').addEventListener('click', () => (state.batch ? startBatch() : startSingle()));
 
+  // Android 10 and older: nothing can be saved without the storage permission.
+  async function storageAllowed() {
+    const r = await api.ensure_storage();
+    if (r && r.success) return true;
+    toast((r && r.error) || 'Storage permission is needed', 'error', 7000);
+    return false;
+  }
+
   const queueLabels = {};
   $('queueAddBtn').addEventListener('click', async () => {
     let added = 0;
+    if (!(await storageAllowed())) return;
     if (state.single) {
       const d = state.single;
       const media = state.type;
@@ -409,6 +447,7 @@
     state.downloading = true;
     state.paused = false;
     $('pTitle').textContent = title;
+    lastPct = -1;
     $('pThumb').src = thumb || '';
     show($('pThumb'), !!thumb);
     $('pPct').textContent = '0%';
@@ -434,9 +473,14 @@
     updateActionBar();
   }
 
+  function qualityName(d, quality) {
+    const r = (d.resolutions || []).find((x) => String(x.height) === quality);
+    return r ? shortSide(r) + 'p' : 'Best';
+  }
+
   async function startSingle() {
     const d = state.single;
-    if (!d || state.downloading) return;
+    if (!d || state.downloading || !(await storageAllowed()) || state.downloading) return;
     const media = state.type;
     const quality = media === 'video' ? state.quality : state.audio;
     beginProgress(d.title || 'Downloading…', d.thumbnail);
@@ -444,7 +488,12 @@
     try {
       res = await api.download_single(
         d.webpage_url, media, quality, state.settings.download_dir || '', state.settings.turbo_enabled !== false,
-        $('clipStart').value.trim(), $('clipEnd').value.trim(), $('optSubs').checked, $('optMeta').checked
+        $('clipStart').value.trim(), $('clipEnd').value.trim(), $('optSubs').checked, $('optMeta').checked, null,
+        // The engine writes the history entry itself, so it is there even if this page is closed.
+        {
+          title: d.title || '', platform: d.platform || 'Online Video', duration: d.duration || '--', thumbnail: d.thumbnail || '',
+          format: media === 'audio' ? state.audio : `${qualityName(d, quality)} ${(state.settings.container || 'mp4').toUpperCase()}`,
+        }
       );
     } catch (e) {
       res = { error: String(e) };
@@ -457,20 +506,8 @@
     }
     state.lastFile = res.file_path || null;
     api.play_completion_sound();
-    await api.add_history({
-      id: Date.now().toString(),
-      title: d.title || res.title || fileName(res.file_path),
-      platform: d.platform || 'Online Video',
-      url: d.webpage_url,
-      file_path: res.file_path,
-      format: media === 'audio' ? state.audio
-        : `${quality === 'best' ? 'Best' : quality + 'p'} ${(state.settings.container || 'mp4').toUpperCase()}`,
-      duration: d.duration || '--',
-      thumbnail: d.thumbnail || '',
-      size: res.file_size ? (res.file_size / 1048576).toFixed(1) + ' MB' : '',
-      timestamp: new Date().toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }),
-    });
-    showDone(d.title || fileName(res.file_path), res.file_size, media);
+    showDone(d.title || fileName(res.file_path), res.file_size, media, res.note);
+    refreshHistoryCount();
     state.lastDismissedClip = d.webpage_url;
     resetResult();
     input.value = '';
@@ -480,7 +517,7 @@
   async function startBatch() {
     if (!state.batch || state.downloading) return;
     const sel = batchSelection();
-    if (!sel.items.length) return;
+    if (!sel.items.length || !(await storageAllowed()) || state.downloading) return;
     beginProgress(`Item 1 of ${sel.items.length}`);
     let res;
     try {
@@ -560,6 +597,7 @@
     $('pSize').textContent = downloaded && total ? `${downloaded} / ${total}` : (downloaded || '');
     if (status && state.single) $('pTitle').textContent = status === 'Downloading...' ? state.single.title : status;
     else if (status && !state.batch) $('pTitle').textContent = status;
+    else if (status && state.batch) $('pSpeed').textContent = status.startsWith('Converting') ? 'Converting for all phones' : '';
   };
 
   window.update_bulk_progress = function (idx, total, title, status) {
@@ -576,8 +614,32 @@
 
   // ------------------------------------------------------------ queue
 
+  function queueLine(j) {
+    let sub;
+    if (j.status === 'downloading') sub = [j.converting ? 'Converting for all phones' : '', j.percent ? j.percent + '%' : (j.converting ? '' : 'Starting…'), j.speed, j.eta ? 'ETA ' + j.eta : ''].filter(Boolean).join(' · ');
+    else if (j.status === 'queued') sub = 'Waiting';
+    else if (j.status === 'done') sub = '✓ ' + (j.note || 'Saved');
+    else if (j.status === 'cancelled') sub = 'Cancelled';
+    else sub = j.error || 'Failed';
+    const fmt = queueLabels[j.id] || (j.media_type === 'audio' ? j.quality : (j.quality === 'best' ? 'Best' : j.quality.replace(/p$/, '') + 'p'));
+    return `${fmt} · ${sub}`;
+  }
+
+  let queueShape = '';
   window.on_queue_update = function (jobs) {
     jobs = jobs || [];
+    // Only progress changed: update that row and leave the buttons alone, so a tap is never lost.
+    const shape = JSON.stringify(jobs.map((j) => [j.id, j.status, j.title]));
+    if (shape === queueShape) {
+      jobs.forEach((j, i) => {
+        if (j.status !== 'downloading') return;
+        const row = $('qList').children[i];
+        row.querySelector('.item-sub').textContent = queueLine(j);
+        row.querySelector('.mini-bar div').style.width = (Number(j.percent) || 0) + '%';
+      });
+      return;
+    }
+    queueShape = shape;
     const active = jobs.filter((j) => j.status === 'queued' || j.status === 'downloading');
     state.queueActive = jobs.some((j) => j.status === 'downloading');
     $('qBadge').textContent = active.length;
@@ -586,21 +648,14 @@
     show($('qClear'), jobs.some((j) => ['done', 'failed', 'cancelled'].includes(j.status)));
     show($('qEmpty'), jobs.length === 0);
     $('qList').innerHTML = jobs.map((j) => {
-      let sub;
-      if (j.status === 'downloading') sub = [j.percent ? j.percent + '%' : 'Starting…', j.speed, j.eta ? 'ETA ' + j.eta : ''].filter(Boolean).join(' · ');
-      else if (j.status === 'queued') sub = 'Waiting';
-      else if (j.status === 'done') sub = '✓ Saved';
-      else if (j.status === 'cancelled') sub = 'Cancelled';
-      else sub = j.error || 'Failed';
       const cls = j.status === 'failed' ? ' err' : j.status === 'done' ? ' okc' : '';
-      const fmt = queueLabels[j.id] || (j.media_type === 'audio' ? j.quality : (j.quality === 'best' ? 'Best' : j.quality + 'p'));
       const thumb = j.thumbnail ? `<img class="item-thumb" src="${esc(j.thumbnail)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : `<div class="item-thumb">${j.media_type === 'audio' ? '🎵' : '🎬'}</div>`;
       const btn = j.status === 'downloading'
         ? `<button class="item-btn" data-act="cancel" aria-label="Cancel">${ICON.x}</button>`
         : `<button class="item-btn" data-act="remove" data-id="${esc(j.id)}" aria-label="Remove">${ICON.trash}</button>`;
       return `<div class="item">${thumb}<div class="item-body">
           <div class="item-title">${esc(j.title || j.url)}</div>
-          <div class="item-sub${cls}">${esc(fmt)} · ${esc(sub)}</div>
+          <div class="item-sub${cls}">${esc(queueLine(j))}</div>
           ${j.status === 'downloading' ? `<div class="mini-bar"><div style="width:${Number(j.percent) || 0}%"></div></div>` : ''}
         </div><div class="item-actions">${btn}</div></div>`;
     }).join('');
@@ -638,7 +693,7 @@
     $('hList').innerHTML = historyCache.map((h, i) => {
       const audio = /mp3|m4a|wav/i.test(h.format || '');
       const thumb = h.thumbnail ? `<img class="item-thumb" src="${esc(h.thumbnail)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : `<div class="item-thumb">${audio ? '🎵' : '🎬'}</div>`;
-      const meta = h.file_exists === false ? 'File moved or deleted' : [h.format, h.size, h.timestamp].filter(Boolean).join(' · ');
+      const meta = h.file_exists === false ? 'File moved or deleted' : [h.format, h.size, h.ts ? new Date(h.ts).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : h.timestamp].filter(Boolean).join(' · ');
       return `<div class="item${h.file_exists === false ? ' missing' : ''}" data-i="${i}">${thumb}
         <div class="item-body"><div class="item-title">${esc(h.title)}</div><div class="item-sub">${esc(meta)}</div></div>
         <div class="item-actions">
@@ -853,10 +908,13 @@
     if (autoUpdating) return;
     autoUpdating = true;
     try {
-      while (state.downloading || state.queueActive) await new Promise((r) => setTimeout(r, 15000));
-      const r = await api.update_ytdlp();
+      let r;
+      do {
+        while (state.downloading || state.queueActive) await new Promise((done) => setTimeout(done, 15000));
+        r = await api.update_ytdlp(); // refuses while anything is running
+        if (r && r.busy) await new Promise((done) => setTimeout(done, 15000));
+      } while (r && r.busy);
       if (r && r.success) {
-        await api.restart_engine();
         $('setYtdlp').textContent = 'Version ' + r.version;
         show($('setUpdate'), false);
         show($('setUpdateMsg'), false);
@@ -877,9 +935,8 @@
       $('setYtdlp').textContent = 'Version ' + r.version;
       show(btn, false);
       show($('setUpdateMsg'), false);
-      api.restart_engine();
     } else {
-      toast('Update failed: ' + ((r && r.error) || 'unknown'), 'error');
+      toast(r && r.busy ? r.error : 'Update failed: ' + ((r && r.error) || 'unknown'), 'error');
       btn.disabled = false;
       btn.textContent = 'Update engine';
     }
@@ -925,7 +982,7 @@
         $('waSetupTitle').textContent = st.installed === false
           ? `${label} not found on this phone`
           : `Save ${label} statuses`;
-        show($('waSteps'), true);
+        show($('waSteps'), st.needs_picker !== false); // Android 10 and older only ask for a permission
         show($('waGrant'), true);
         show($('waOpenApp'), st.installed !== false);
         show($('waSetup'), true);
@@ -1032,7 +1089,13 @@
     analyze();
   });
 
+  async function refreshQueue() {
+    try { window.on_queue_update(await api.get_queue()); } catch (e) {}
+  }
+  window.addEventListener('hxengineready', refreshQueue);
+
   window.addEventListener('pywebviewready', async () => {
+    state.ready = true;
     try {
       state.settings = (await api.get_settings()) || {};
       applyTheme(state.settings.theme === 'dark' ? 'dark' : 'light');
@@ -1047,7 +1110,7 @@
         $('appUpdState').textContent = 'Version ' + (v.app_version || '');
       }
     } catch (e) {}
-    try { window.on_queue_update(await api.get_queue()); } catch (e) {}
+    refreshQueue();
     checkClipboard();
     setTimeout(() => api.check_updates_async(), 4000);
   });

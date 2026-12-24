@@ -3,6 +3,7 @@ package com.husnexa.downloader
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.DownloadManager
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -16,6 +17,7 @@ import android.webkit.MimeTypeMap
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.view.textclassifier.TextClassifier
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
@@ -62,7 +64,33 @@ class MainActivity : ComponentActivity(), Engine.Listener {
         }.start()
     }
 
-    private val permissionRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {}
+    /** The page call waiting for the storage permission (Android 10 and older). */
+    private var storagePageId: Int? = null
+    private val permissionRequest = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        val pageId = storagePageId ?: return@registerForActivityResult
+        storagePageId = null
+        respond(pageId, storageAnswer())
+    }
+
+    /** Android 11+ needs no permission to save into Download/Husnexa. */
+    private fun canSave() = Build.VERSION.SDK_INT > 29 ||
+        ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+
+    private fun storageAnswer(): JSONObject =
+        if (canSave()) JSONObject().put("success", true)
+        else JSONObject().put("error", "Husnexa needs the Storage permission to save files. If it doesn't ask again, allow it " +
+            "in the phone's Settings → Apps → Husnexa Saver → Permissions.")
+
+    /** Asks for the storage permission when it is missing, then answers the page. */
+    private fun ensureStorage(pageId: Int) = runOnUiThread {
+        if (canSave() || storagePageId != null) {
+            respond(pageId, storageAnswer())
+        } else {
+            storagePageId = pageId
+            permissionRequest.launch(arrayOf(
+                Manifest.permission.WRITE_EXTERNAL_STORAGE, Manifest.permission.READ_EXTERNAL_STORAGE))
+        }
+    }
 
     /** In-app sign-in (LoginActivity): the page call waiting for it. */
     private var signInPageId: Int? = null
@@ -163,7 +191,7 @@ class MainActivity : ComponentActivity(), Engine.Listener {
 
         Engine.listener = this
         Engine.start(this)
-        Thread { try { SignIn.rebuild() } catch (_: Exception) {} }.start()
+        Thread { try { SignIn.migrate(); SignIn.rebuild() } catch (_: Exception) {} }.start()
         requestStartupPermissions()
         handleShareIntent(intent)
         webView.loadUrl("https://appassets.androidplatform.net/assets/www/index.html")
@@ -215,7 +243,7 @@ class MainActivity : ComponentActivity(), Engine.Listener {
     // ---------------------------------------------------------------- Engine.Listener
 
     override fun onEngineReady() {
-        if (pageLoaded) evalJs("window.__hxReady && window.__hxReady()")
+        evalJs("window.__hxReady && window.__hxReady()")
     }
 
     override fun onResult(pageId: Int, json: String) {
@@ -266,7 +294,7 @@ class MainActivity : ComponentActivity(), Engine.Listener {
         when (method) {
             "get_clipboard_text" -> runOnUiThread { respond(pageId, clipboardText()) }
             "check_clipboard_url" -> runOnUiThread {
-                val url = clipboardText().trim().takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                val url = newClipboardText().trim().takeIf { it.startsWith("http://") || it.startsWith("https://") }
                     ?.let { URL_REGEX.find(it)?.value }
                 respond(pageId, if (url != null) JSONObject().put("has_url", true).put("url", url)
                                 else JSONObject().put("has_url", false))
@@ -305,11 +333,15 @@ class MainActivity : ComponentActivity(), Engine.Listener {
                     evalJs("window.onBackgroundUpdateCheck && window.onBackgroundUpdateCheck($res)")
                 }.start()
             }
+            // Replaces yt-dlp and restarts only the Python engine, once nothing is running.
             "update_ytdlp" -> Thread {
-                evalJs("window.update_ytdlp_progress && window.update_ytdlp_progress(40, 'Downloading the newest yt-dlp...')")
                 val res = try {
-                    YoutubeDL.getInstance().updateYoutubeDL(applicationContext, YoutubeDL.UpdateChannel.STABLE)
-                    JSONObject().put("success", true).put("version", YoutubeDL.getInstance().version(applicationContext) ?: ytdlpVersion())
+                    val updated = Engine.update(applicationContext) {
+                        evalJs("window.update_ytdlp_progress && window.update_ytdlp_progress(40, 'Downloading the newest yt-dlp...')")
+                        YoutubeDL.getInstance().updateYoutubeDL(applicationContext, YoutubeDL.UpdateChannel.STABLE)
+                    }
+                    if (updated) JSONObject().put("success", true).put("version", YoutubeDL.getInstance().version(applicationContext) ?: ytdlpVersion())
+                    else JSONObject().put("busy", true).put("error", "Something is still running. Try again when it is finished.")
                 } catch (e: Throwable) {
                     // Errors too: a failed update must never close the app.
                     Log.e("Husnexa", "yt-dlp update failed", e)
@@ -317,15 +349,11 @@ class MainActivity : ComponentActivity(), Engine.Listener {
                 }
                 respond(pageId, res)
             }.start()
+            "ensure_storage" -> ensureStorage(pageId)
             "restart_app" -> {
                 respond(pageId, JSONObject().put("restarting", true))
                 Engine.restart(applicationContext)
                 runOnUiThread { pageLoaded = false; webView.reload() }
-            }
-            // Restart only the Python engine (after a yt-dlp update), keeping the page as it is.
-            "restart_engine" -> {
-                Engine.restart(applicationContext)
-                respond(pageId, JSONObject().put("success", true))
             }
             // ---- app self-update (GitHub APK build)
             "app_update_check" -> Thread { respond(pageId, AppUpdater.check()) }.start()
@@ -352,8 +380,10 @@ class MainActivity : ComponentActivity(), Engine.Listener {
                 }
             }
             "signin_out" -> {
-                SignIn.site(args.optString(0))?.let { runOnUiThread { SignIn.signOut(it) } }
-                respond(pageId, JSONObject().put("success", true))
+                runOnUiThread {
+                    SignIn.site(args.optString(0))?.let(SignIn::signOut)
+                    respond(pageId, JSONObject().put("success", true))
+                }
             }
             "share_diagnostics" -> Thread {
                 val text = Diagnostics.report(applicationContext, ytdlpVersion())
@@ -378,7 +408,7 @@ class MainActivity : ComponentActivity(), Engine.Listener {
             "status_grant" -> runOnUiThread {
                 val app = StatusSaver.app(args.optString(0))
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-                    respond(pageId, JSONObject().put("success", true))
+                    ensureStorage(pageId)
                 } else {
                     treePickerPending = pageId to app
                     try {
@@ -425,6 +455,26 @@ class MainActivity : ComponentActivity(), Engine.Listener {
         return true
     }
 
+    private var clipSeen = 0L
+    private var clipText = ""
+
+    /**
+     * The copied text, read at most once per copy. Android 12+ shows "pasted from your clipboard"
+     * every time an app reads it, so first look at the description (which is silent): skip what
+     * was read before and what Android says is not a link.
+     */
+    private fun newClipboardText(): String {
+        if (Build.VERSION.SDK_INT >= 26) try {
+            val about = getSystemService(ClipboardManager::class.java).primaryClipDescription ?: return ""
+            if (about.timestamp != 0L && about.timestamp == clipSeen) return clipText
+            if (Build.VERSION.SDK_INT >= 31 && about.classificationStatus == ClipDescription.CLASSIFICATION_COMPLETE &&
+                about.getConfidenceScore(TextClassifier.TYPE_URL) < 0.3f) return ""
+            clipSeen = about.timestamp
+        } catch (_: Exception) {}
+        clipText = clipboardText()
+        return clipText
+    }
+
     private fun clipboardText(): String = try {
         val cm = getSystemService(ClipboardManager::class.java)
         cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
@@ -454,6 +504,9 @@ class MainActivity : ComponentActivity(), Engine.Listener {
     private fun playFile(path: String): JSONObject {
         val file = File(path)
         if (path.isBlank() || !file.isFile) return JSONObject().put("error", "File not found on disk")
+        // The page may only open files this app saved.
+        if (!file.canonicalPath.startsWith(Engine.downloadDir.canonicalPath + File.separator))
+            return JSONObject().put("error", "File not found on disk")
         val ext = file.extension.lowercase()
         val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
             ?: if (ext in AUDIO_EXTENSIONS) "audio/*" else "video/*"
@@ -492,7 +545,13 @@ class MainActivity : ComponentActivity(), Engine.Listener {
             val latest = JSONObject(body).optString("tag_name").removePrefix("v")
             ytdlp.put("latest", latest).put("update_available", isNewer(latest, current))
         } catch (e: Exception) {
-            ytdlp.put("error", "Couldn't reach GitHub")
+            try {
+                val latest = AppUpdater.latestTag("yt-dlp/yt-dlp").removePrefix("v")
+                check(latest.isNotEmpty())
+                ytdlp.put("latest", latest).put("update_available", isNewer(latest, current))
+            } catch (e: Exception) {
+                ytdlp.put("error", "Couldn't reach GitHub")
+            }
         }
         return JSONObject().put("ytdlp", ytdlp).put("app", AppUpdater.check())
     }

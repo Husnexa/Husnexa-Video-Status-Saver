@@ -3,6 +3,7 @@ package com.husnexa.downloader
 import android.content.Context
 import android.media.MediaScannerConnection
 import android.os.Environment
+import android.os.SystemClock
 import android.util.Log
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
@@ -23,6 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 object Engine {
     private const val TAG = "HusnexaEngine"
+    private const val HOLD_MS = 45_000L
 
     /** Receives what the engine wants the page to see. Set by MainActivity while it is open. */
     interface Listener {
@@ -49,6 +51,18 @@ object Engine {
     @Volatile private var stopping = false
     @Volatile private var starting = false
 
+    /** A page call waiting for the engine: it is still starting, or being updated. */
+    private class Waiting(val pageId: Int, val method: String, val args: JSONArray)
+    private val waiting = ArrayList<Waiting>()
+    /** While yt-dlp is being replaced, new calls wait here instead of failing (see update). */
+    @Volatile private var holdUntil = 0L
+    @Volatile private var busy = false
+    @Volatile private var lastBusy = 0L
+
+    /** True when nothing is being read or downloaded, so the engine may be restarted. */
+    val isIdle: Boolean
+        get() = pending.isEmpty() && !busy && SystemClock.elapsedRealtime() - lastBusy > 3000
+
     val dataDir: File get() = File(appContext.filesDir, "husnexa").apply { mkdirs() }
 
     val downloadDir: File
@@ -68,6 +82,7 @@ object Engine {
             } catch (e: Throwable) {
                 Log.e(TAG, "engine failed to start", e)
                 startError = e.message ?: e.toString()
+                flushWaiting()
                 listener?.onJs("window.__hxEngineError && window.__hxEngineError(${JSONObject.quote(startError)})")
             } finally {
                 starting = false
@@ -86,9 +101,53 @@ object Engine {
         process?.destroy()
         process = null
         writer = null
+        setBusy(false)
         failPending("The engine was restarted.")
         stopping = false
     }
+
+    /**
+     * Runs replace (which swaps yt-dlp for a newer one) and restarts the engine, without
+     * interrupting anything: it refuses while something is running, and links pasted meanwhile
+     * wait and are read by the new engine. Returns false when the engine is not idle.
+     */
+    fun update(context: Context, replace: () -> Unit): Boolean {
+        synchronized(waiting) {
+            if (!isReady || !isIdle) return false
+            holdUntil = SystemClock.elapsedRealtime() + HOLD_MS
+        }
+        // A very slow download must not keep the user waiting: let the calls through after a while.
+        Thread({
+            Thread.sleep(HOLD_MS + 100)
+            flushWaiting()
+        }, "engine-hold").apply { isDaemon = true }.start()
+        try {
+            replace()
+            while (!isIdle) Thread.sleep(1000)
+            restart(context)
+        } finally {
+            holdUntil = 0L
+            flushWaiting()
+        }
+        return true
+    }
+
+    private fun setBusy(value: Boolean) {
+        if (busy && !value) lastBusy = SystemClock.elapsedRealtime()
+        busy = value
+        DownloadService.setBusy(appContext, value)
+    }
+
+    private fun flushWaiting() {
+        val calls = synchronized(waiting) {
+            if (mustWait()) return
+            ArrayList(waiting).also { waiting.clear() }
+        }
+        calls.forEach { send(it.pageId, it.method, it.args) }
+    }
+
+    private fun mustWait() =
+        SystemClock.elapsedRealtime() < holdUntil || (!isReady && startError == null)
 
     private fun launch() {
         val ctx = appContext
@@ -148,10 +207,31 @@ object Engine {
 
     /** Sends a page call to Python. The answer comes back through Listener.onResult. */
     fun call(pageId: Int, method: String, args: JSONArray) {
+        synchronized(waiting) {
+            if (mustWait()) {
+                waiting.add(Waiting(pageId, method, args))
+                return
+            }
+        }
+        send(pageId, method, args)
+    }
+
+    private fun send(pageId: Int, method: String, args: JSONArray) {
         val id = nextId.getAndIncrement()
         pending[id] = pageId
+        if (!write(id, method, args)) {
+            pending.remove(id)
+            val msg = startError ?: "The download engine is still starting. Try again in a moment."
+            listener?.onResult(pageId, JSONObject().put("error", msg).toString())
+        }
+    }
+
+    /** Calls Python without waiting for an answer. */
+    private fun tell(method: String, args: JSONArray) = write(nextId.getAndIncrement(), method, args)
+
+    private fun write(id: Int, method: String, args: JSONArray): Boolean {
         val line = JSONObject().put("id", id).put("method", method).put("args", args).toString()
-        val ok = try {
+        return try {
             synchronized(writeLock) {
                 val w = writer ?: throw IllegalStateException("not running")
                 w.write(line)
@@ -161,11 +241,6 @@ object Engine {
             true
         } catch (e: Exception) {
             false
-        }
-        if (!ok) {
-            pending.remove(id)
-            val msg = startError ?: "The download engine is still starting. Try again in a moment."
-            listener?.onResult(pageId, JSONObject().put("error", msg).toString())
         }
     }
 
@@ -186,6 +261,7 @@ object Engine {
             process = null
             writer = null
             isReady = false
+            setBusy(false)
             failPending("The download engine stopped. It is restarting, please try again.")
             if (!stopping) {
                 Thread.sleep(1000)
@@ -212,8 +288,14 @@ object Engine {
                     isReady = true
                     Log.i(TAG, "engine ready: $engineInfo")
                     listener?.onEngineReady()
+                    flushWaiting()
                 }
-                "busy" -> DownloadService.setBusy(appContext, msg.optBoolean("value"))
+                "busy" -> setBusy(msg.optBoolean("value"))
+                "open_page" -> msg.optJSONObject("value")?.let { page ->
+                    PageReader.read(appContext, page.optString("url")) { status, url, html ->
+                        Thread({ tell("page_opened", JSONArray().put(page.optInt("id")).put(status).put(url).put(html)) }, "page-result").start()
+                    }
+                }
                 "scan" -> MediaScannerConnection.scanFile(appContext, arrayOf(msg.optString("value")), null, null)
             }
         }

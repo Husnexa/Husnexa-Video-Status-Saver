@@ -39,10 +39,11 @@ Two flavors:
 
 ```powershell
 python -m pip install yt-dlp
-python tests/test_engine.py          # offline: quality, watermark, MKV, folders, links
+python tests/test_engine.py          # offline: quality, converting, file names, queue, links
 python tests/test_engine.py --live   # + real Snapchat pages
 ```
 
+The conversion checks need `ffmpeg` on the PATH (or its path in `HX_FFMPEG`); without it they are skipped.
 Run the tests after any change to `assets/py/` and after updating yt-dlp.
 
 ## Release (self-update)
@@ -55,10 +56,11 @@ Run the tests after any change to `assets/py/` and after updating yt-dlp.
    attach the APK, publish. Installed apps offer the update the next time they open.
    From the command line: `gh release create vX.Y.Z Husnexa-Video-Status-Saver.apk --title ... --notes ...`
 
-**Signing:** the release build is still signed with the *debug* key (see `signingConfig` in
-`app/build.gradle.kts`). Before giving the app to anyone, create a real keystore and use it for
-every release from then on. Updates only install over an app signed with the same key, so keep
-the keystore and its password backed up and never commit them.
+**Signing:** every public release so far is signed with the *debug* key of the PC it was built on
+(`~/.android/debug.keystore`). Android installs an update only when it is signed with the same key,
+so keep a backup of that file, never commit it, and build releases only with it. The build prints
+"Signing key: same as the public releases" or a warning when the key is another one.
+Google Play does not accept the debug key: a Play Store version needs its own.
 
 ## Yearly upkeep checklist
 
@@ -82,6 +84,8 @@ fixed without a new app release.
   are not 16 KB-page aligned yet. On a phone running with 16 KB pages FFmpeg may fail to start
   (merging and MP3 conversion). Fix: a youtubedl-android release that rebuilds them.
 - Snapchat uses our own extractor (`husnexa_extractors.py`), with yt-dlp's as a fallback. If
-  Snapchat changes its pages, `python tests/test_engine.py --live` shows it.
+  Snapchat changes its pages, `python tests/test_engine.py --live` shows it. On the phone Snapchat
+  serves its pages to browsers only, so the engine asks `PageReader.kt` to open them in WebView;
+  a very old WebView is refused.
 - Google/YouTube block sign-in inside apps, so YouTube sign-in still needs a `cookies.txt`.
 - WhatsApp statuses: only ones already viewed in WhatsApp, for 24 hours.

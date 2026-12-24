@@ -42,7 +42,7 @@ class LoginActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16), dp(10), dp(10), dp(10))
-            setBackgroundColor(Color.parseColor("#0D1322"))
+            setBackgroundColor(Color.parseColor("#20314E"))
         }
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         texts.addView(TextView(this).apply {
@@ -53,7 +53,7 @@ class LoginActivity : ComponentActivity() {
         })
         status = TextView(this).apply {
             text = "Your password goes only to ${site.label}."
-            setTextColor(Color.parseColor("#8B98AD"))
+            setTextColor(Color.parseColor("#B0C4E0"))
             textSize = 12f
         }
         texts.addView(status)
@@ -92,7 +92,7 @@ class LoginActivity : ComponentActivity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0D1322"))
+            setBackgroundColor(Color.parseColor("#20314E"))
             addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(progress, LinearLayout.LayoutParams(MATCH_PARENT, dp(3)))
             addView(webView, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))

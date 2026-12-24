@@ -9,7 +9,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -26,11 +28,6 @@ class DownloadService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
-        }
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
         try {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, build(this, lastPercent), type)
@@ -38,6 +35,7 @@ class DownloadService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        inForeground = true
         if (wakeLock == null) {
             wakeLock = (getSystemService(POWER_SERVICE) as PowerManager)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "husnexa:download")
@@ -60,33 +58,66 @@ class DownloadService : Service() {
     override fun onDestroy() {
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
+        running = false
+        inForeground = false
         super.onDestroy()
     }
 
     companion object {
         private const val CHANNEL_ID = "downloads"
         private const val NOTIFICATION_ID = 42
-        private const val ACTION_STOP = "stop"
+        private const val STOP_DELAY_MS = 2000L
         private val PERCENT = Regex("""^window\.update_progress\(([\d.]+)""")
 
         @Volatile private var busy = false
         @Volatile private var lastPercent = -1
         @Volatile private var lastPost = 0L
 
-        fun setBusy(ctx: Context, value: Boolean) {
-            if (busy == value) return
-            busy = value
-            lastPercent = -1
-            try {
-                if (value) {
-                    ensureChannel(ctx)
-                    ContextCompat.startForegroundService(ctx, Intent(ctx, DownloadService::class.java))
-                } else {
-                    ctx.startService(Intent(ctx, DownloadService::class.java).setAction(ACTION_STOP))
+        // Only touched on the main thread.
+        private var running = false
+        private var inForeground = false
+        private val main = Handler(Looper.getMainLooper())
+        private var stopTask: Runnable? = null
+
+        /**
+         * Starts the service with the first download and stops it a moment after the last one.
+         * Between two queue jobs the engine is idle for an instant; the delay keeps the same
+         * service (and its wake lock) running then. Android would not allow starting a new one
+         * while the app is in the background.
+         */
+        fun setBusy(context: Context, value: Boolean) {
+            val ctx = context.applicationContext
+            main.post {
+                if (busy == value) return@post
+                busy = value
+                lastPercent = -1
+                stopTask?.let(main::removeCallbacks)
+                stopTask = null
+                if (!value) {
+                    scheduleStop(ctx)
+                } else if (!running) {
+                    try {
+                        ensureChannel(ctx)
+                        ContextCompat.startForegroundService(ctx, Intent(ctx, DownloadService::class.java))
+                        running = true
+                    } catch (_: Exception) {
+                        // Android may refuse to start a service while the app is in the background.
+                    }
                 }
-            } catch (_: Exception) {
-                // Android may refuse to start a service while the app is in the background.
             }
+        }
+
+        private fun scheduleStop(ctx: Context) {
+            val task = object : Runnable {
+                override fun run() {
+                    if (busy || !running) return
+                    // Stopping before the service has shown its notification would crash the app.
+                    if (!inForeground) { main.postDelayed(this, STOP_DELAY_MS); return }
+                    ctx.stopService(Intent(ctx, DownloadService::class.java))
+                }
+            }
+            stopTask = task
+            main.postDelayed(task, STOP_DELAY_MS)
         }
 
         fun onProgressJs(ctx: Context, code: String) {

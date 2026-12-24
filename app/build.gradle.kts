@@ -1,3 +1,6 @@
+import java.security.KeyStore
+import java.security.MessageDigest
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -16,8 +19,8 @@ android {
         applicationId = "com.husnexa.downloader"
         minSdk = 24
         targetSdk = 36
-        versionCode = 15
-        versionName = "1.5.2"
+        versionCode = 16
+        versionName = "1.5.3"
         ndk { abiFilters += targetAbi }
     }
 
@@ -43,8 +46,8 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Signed with the debug key for now so the APK installs on a phone for testing.
-            // Replace with a real upload key before publishing.
+            // Every public release so far is signed with this PC's debug key. Android only installs
+            // an update signed with the same key, so releases must keep using it (see checkSigningKey).
             signingConfig = signingConfigs.getByName("debug")
         }
     }
@@ -68,6 +71,26 @@ android {
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { buildConfig = true }
 }
+
+// SHA-256 of the certificate all public releases are signed with (it is public: it is in every APK).
+val releaseCertificate = "46851de8"
+
+/** Warns loudly when a release would be signed with another key: phones would refuse it as an update. */
+val checkSigningKey by tasks.registering {
+    val keystore = android.signingConfigs.getByName("debug").storeFile
+    doLast {
+        val actual = if (keystore == null || !keystore.isFile) "missing" else {
+            val store = KeyStore.getInstance(keystore, "android".toCharArray())
+            MessageDigest.getInstance("SHA-256")
+                .digest(store.getCertificate("androiddebugkey").encoded).joinToString("") { "%02x".format(it) }
+        }
+        if (!actual.startsWith(releaseCertificate)) logger.error(
+            "WARNING: this release is NOT signed with the key of the public releases ($actual). " +
+                "Fine for your own copy, but phones with Husnexa installed can't update to it.")
+        else logger.lifecycle("Signing key: same as the public releases.")
+    }
+}
+tasks.matching { it.name.startsWith("package") && it.name.endsWith("Release") }.configureEach { dependsOn(checkSigningKey) }
 
 dependencies {
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")

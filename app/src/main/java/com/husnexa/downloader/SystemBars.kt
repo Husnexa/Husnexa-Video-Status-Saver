@@ -15,8 +15,8 @@ import androidx.core.view.WindowInsetsCompat
  * and the keyboard.
  */
 object SystemBars {
-    const val DARK_BG = 0xFF070A12.toInt()
-    const val LIGHT_BG = 0xFFEEF2F9.toInt()
+    const val DARK_BG = 0xFF16243B.toInt()
+    const val LIGHT_BG = 0xFFCDD9E8.toInt()
 
     /** Call before setContentView. */
     fun edgeToEdge(activity: ComponentActivity, light: Boolean = false) {

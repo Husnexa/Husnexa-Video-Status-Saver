@@ -37,29 +37,29 @@ COOKIE_BROWSERS = ('chrome', 'edge', 'brave', 'firefox', 'opera', 'chromium', 'v
 COOKIE_KINDS = ('bot', 'age', 'members', 'private', 'login')
 
 TRIED_COOKIES_HINT = (
-    "The app tried your saved sign-ins and they didn't work. "
-    "Sign in to the site in Firefox and try again, or import a cookies.txt file."
+    "The app tried your saved sign-in and it didn't work. "
+    "Sign in again under Settings → Sign-in."
 )
 
 # (kind, message for the user, lowercase text that identifies it), checked in order
 ERROR_RULES = (
-    ('cookies', "Couldn't read that browser's cookies. Close the browser and try again, or import a cookies.txt file.",
+    ('cookies', "Couldn't use the saved sign-in. Sign in again under Settings → Sign-in.",
      ('could not copy chrome cookie', 'failed to decrypt', 'cookies database', 'failed to load cookies')),
     ('bot', "This site is blocking your internet connection as a 'bot' for now. Switch between Wi-Fi and "
             "mobile data and try again, or sign in under Settings → Sign-in.",
      ('not a bot',)),
-    ('age', "This video is age-restricted. Sign in to an adult account in your browser and try again.",
+    ('age', "This video is age-restricted. Sign in to an adult account under Settings → Sign-in and try again.",
      ('confirm your age', 'age-restricted', 'age restricted', 'inappropriate for some users')),
     ('members', "This video is only for channel members or subscribers.",
      ('members-only', 'members only', 'join this channel', 'subscriber-only', 'subscribers only')),
-    ('private', "This video is private. You need to be signed in to an account that can see it.",
+    ('private', "This video is private. Sign in under Settings → Sign-in with an account that can see it.",
      ('private video', 'video is private', 'content is private', 'account is private')),
     ('geo', "This video isn't available in your country.",
      ('available in your country', 'not available from your location', 'geo restriction', 'geo-restrict',
       'blocked it in your country')),
     ('rate', "This site is limiting requests right now. Wait a few minutes and try again.",
      ('too many requests', 'http error 429')),
-    ('login', "This site needs you to be signed in. Sign in to it in your browser and try again.",
+    ('login', "This site needs you to be signed in. Sign in under Settings → Sign-in and try again.",
      ('sign in to', 'log in to', 'login required', 'you must log in', 'please log in', 'requires authentication',
       'use --cookies')),
     ('unavailable', "This video is unavailable. It may have been removed.",
@@ -68,8 +68,11 @@ ERROR_RULES = (
      ('unsupported url',)),
     ('format', "That quality isn't available for this video. Choose another one.",
      ('requested format is not available',)),
-    ('disk', "There isn't enough disk space. Free some space or choose another folder.",
+    ('disk', "There isn't enough free space on the phone. Delete some files and try again.",
      ('no space left', 'not enough space', 'errno 28')),
+    ('permission', "Husnexa isn't allowed to save files. In the phone's Settings → Apps → Husnexa Saver → "
+                   "Permissions, allow Storage and try again.",
+     ('permission denied', 'errno 13', 'operation not permitted')),
     ('network', "Couldn't reach the site. Check your internet connection and try again.",
      ('getaddrinfo', 'timed out', 'connection reset', 'connection was reset', 'recv failure', 'connection aborted',
       'network is unreachable', 'unable to download webpage', 'failed to resolve')),
@@ -221,7 +224,7 @@ def friendly_error(error, tried_cookies=False):
             if tried_cookies and kind in COOKIE_KINDS:
                 return f"{message.split('. ')[0].rstrip('.')}. {TRIED_COOKIES_HINT}"
             return message
-    text = re.sub(r'^ERROR:\s*', '', str(error).strip())
+    text = re.sub(r'^(ERROR:\s*)?(\[HusnexaSnapchat\]\s*)?', '', str(error).strip())
     if not text:
         return "The download failed. Please try again."
     return text[:297] + '...' if len(text) > 300 else text
@@ -403,13 +406,27 @@ def parse_time_to_seconds(t_str):
         return None
     return None
 
+MAX_LOG_BYTES = 256 * 1024
+
+
+def scrub(message):
+    """Removes what would show which video someone downloaded: links, video ids and file names."""
+    text = re.sub(r'(https?://[^\s/?#"\'<>]+)[^\s"\'<>]*', r'\1/…', str(message))
+    text = re.sub(r'(\[[\w:+-]+\]) [^\s:]+:', r'\1 …:', text)
+    return re.sub(r'(?:/storage|/sdcard|/data)/[^\n]*?\.(?:mp4|mkv|webm|m4a|mp3|wav|part|jpg|png|vtt)\b', '<file>', text)
+
+
 def log_error(message):
     """Appends a diagnostic line to app.log in the app data folder (never raises)."""
+    message = scrub(message)
     try:
         import updater
         appdata = updater.get_local_appdata_dir()
         os.makedirs(appdata, exist_ok=True)
-        with open(os.path.join(appdata, "app.log"), "a", encoding="utf-8") as f:
+        log = os.path.join(appdata, "app.log")
+        if os.path.isfile(log) and os.path.getsize(log) > MAX_LOG_BYTES:
+            os.replace(log, log + ".old")
+        with open(log, "a", encoding="utf-8") as f:
             f.write(f"[{datetime.now().isoformat(timespec='seconds')}] {message}\n")
     except Exception:
         pass
@@ -430,7 +447,8 @@ def save_history(history):
         json.dump(history[:50], f, indent=2)
     os.replace(tmp, hfile)
 
-def append_to_history(title, platform, media_type, quality, file_path, url=None, duration=None):
+def append_to_history(title, platform, media_type, quality, file_path, url=None, duration=None,
+                      thumbnail="", container="mp4", format_label=None):
     """Appends completed download entry to history.json (up to 50 items)."""
     if not file_path or not os.path.isfile(file_path):
         return
@@ -448,23 +466,23 @@ def append_to_history(title, platform, media_type, quality, file_path, url=None,
                 log_error(f"history.json unreadable, starting fresh: {e}")
                 history = []
 
-        fsize = format_bytes(os.path.getsize(file_path)) if os.path.isfile(file_path) else ""
+        fsize = (format_bytes(os.path.getsize(file_path)) or '').lstrip('~') if os.path.isfile(file_path) else ""
         if media_type == 'audio':
             fmt_label = str(quality)
-        elif str(quality).isdigit():
-            fmt_label = f"{quality}p MP4"
         else:
-            fmt_label = "Best MP4"
+            size = str(quality).rstrip('p')
+            fmt_label = f"{size + 'p' if size.isdigit() else 'Best'} {str(container).upper()}"
         item = {
             "id": str(int(time.time() * 1000)),
             "title": title or os.path.basename(file_path),
             "platform": platform or "Video",
             "url": url or "",
             "file_path": file_path,
-            "format": fmt_label,
+            "format": format_label or fmt_label,
             "duration": duration or "--",
-            "thumbnail": "",
+            "thumbnail": thumbnail or "",
             "size": fsize or "",
+            "ts": int(time.time() * 1000),
             "timestamp": datetime.now().strftime("%I:%M %p")
         }
         # Deduplicate existing records by file_path
@@ -617,6 +635,7 @@ def extract_video_info(url, cookie_browser=None):
             'title': info.get('title') or f"{platform} Video",
             'channel': info.get('uploader') or info.get('channel') or info.get('creator') or platform,
             'duration': format_duration(info.get('duration')),
+            'duration_seconds': int(info.get('duration') or 0),
             'thumbnail': info.get('thumbnail'),
             'resolutions': resolutions,
             'audio_mp3_size': audio_mp3_size,
@@ -755,8 +774,15 @@ def video_format_opts(quality_option, container='mp4'):
     """
     # Sort by height (what the quality menu shows), not yt-dlp's 'res', which is the smaller
     # side and so treats a vertical 1080x1920 TikTok as "1080" rather than "1920".
+    # A list of mixed videos is capped by the smaller side instead ("1080p" = res:1080), because
+    # there the user picked a name from a menu, not the height of one known video.
     q = str(quality_option)
-    height = f'height:{int(q)}' if q.isdigit() else 'height'
+    if q.isdigit():
+        height = f'height:{int(q)}'
+    elif q.endswith('p') and q[:-1].isdigit():
+        height = f'res:{int(q[:-1])}'
+    else:
+        height = 'height'
     return {
         'format': 'bv*+ba/b',
         'format_sort': [height, 'vcodec:h264', 'acodec:aac', 'ext:mp4:m4a'],
@@ -769,80 +795,156 @@ def video_format_opts(quality_option, container='mp4'):
 # Sites often send their best quality as VP9 or AV1 (Facebook, YouTube 2K/4K). In an MP4 most
 # phone galleries show such a file as "unknown format" and WhatsApp refuses to send it. With
 # compatible=True a finished video that is not already H.264 + AAC/MP3 is converted, keeping
-# the resolution the user chose.
+# the resolution the user chose. When a video can't be converted, the file the site sent is
+# kept: a finished download is never thrown away or reported as failed because of this step.
 PLAYABLE_VIDEO_CODECS = ('h264',)
 PLAYABLE_AUDIO_CODECS = ('aac', 'mp3')
+HDR_TRANSFERS = ('smpte2084', 'arib-std-b67')
+
+_children = set()          # FFmpeg conversions running right now
+
+
+class ConversionSkipped(Exception):
+    """The video was left as the site sent it. The message is ready to show to the user."""
+
+
+def kill_children():
+    """Stops running conversions; called when the engine is told to stop."""
+    for proc in list(_children):
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def probe_media(path, ffmpeg=None):
+    """What ffmpeg -i says about a file. 'video' is the real video stream, not a cover picture."""
+    import subprocess
+    info = {'vcodec': None, 'acodec': None, 'duration': 0.0, 'width': 0, 'height': 0, 'fps': 30.0,
+            'hdr': False, 'video': None, 'cover': None, 'subtitles': 0}
+    try:
+        out = subprocess.run([ffmpeg or get_ffmpeg_path(), '-hide_banner', '-nostdin', '-i', path],
+                             capture_output=True, encoding='utf-8', errors='replace', timeout=60).stderr
+    except Exception as e:
+        log_error(f"could not read the finished file: {type(e).__name__}")
+        return info
+    d = re.search(r'^\s*Duration: (\d+):(\d+):([\d.]+)', out, re.M)
+    if d:
+        info['duration'] = int(d.group(1)) * 3600 + int(d.group(2)) * 60 + float(d.group(3))
+    videos = 0
+    for kind, codec, rest in re.findall(r'^\s*Stream #\S+.*?: (Video|Audio|Subtitle): (\w+)(.*)$', out, re.M):
+        if kind == 'Video':
+            index, videos = videos, videos + 1
+            if '(attached pic)' in rest:
+                info['cover'] = index if info['cover'] is None else info['cover']
+            elif info['video'] is None:
+                info.update(video=index, vcodec=codec.lower(), hdr=any(t in rest for t in HDR_TRANSFERS))
+                size = re.search(r'\b(\d{2,5})x(\d{2,5})\b', rest)
+                if size:
+                    info.update(width=int(size.group(1)), height=int(size.group(2)))
+                fps = re.search(r'([\d.]+) fps', rest)
+                if fps and float(fps.group(1)) > 0:
+                    info['fps'] = float(fps.group(1))
+        elif kind == 'Audio' and info['acodec'] is None:
+            info['acodec'] = codec.lower()
+        elif kind == 'Subtitle':
+            info['subtitles'] += 1
+    return info
 
 
 def probe_codecs(path, ffmpeg=None):
-    """(video codec, audio codec, duration in seconds) of a media file, read from ffmpeg -i."""
+    """(video codec, audio codec, duration in seconds) of a media file."""
+    info = probe_media(path, ffmpeg)
+    return info['vcodec'], info['acodec'], info['duration']
+
+
+def _run_ffmpeg(cmd, duration, progress_hook, cancel_event, tmp, pause_event=None, stall_seconds=60):
+    """Runs one ffmpeg conversion with progress. Returns (ok, last stderr lines).
+
+    Cancel and pause are checked five times a second, whether or not ffmpeg prints anything,
+    and a conversion that makes no progress for stall_seconds is stopped.
+    """
+    import signal
     import subprocess
-    try:
-        out = subprocess.run([ffmpeg or get_ffmpeg_path(), '-hide_banner', '-i', path],
-                             capture_output=True, text=True, errors='replace', timeout=60).stderr
-    except Exception as e:
-        log_error(f"probe failed for {path}: {e}")
-        return None, None, 0.0
-    v = re.search(r'Stream #\S+.*?: Video: (\w+)', out)
-    a = re.search(r'Stream #\S+.*?: Audio: (\w+)', out)
-    d = re.search(r'Duration: (\d+):(\d+):([\d.]+)', out)
-    dur = int(d.group(1)) * 3600 + int(d.group(2)) * 60 + float(d.group(3)) if d else 0.0
-    return (v.group(1).lower() if v else None), (a.group(1).lower() if a else None), dur
-
-
-def needs_compat_convert(path, ffmpeg=None):
-    vcodec, acodec, _ = probe_codecs(path, ffmpeg)
-    if vcodec is None:
-        return False
-    return vcodec not in PLAYABLE_VIDEO_CODECS or (acodec is not None and acodec not in PLAYABLE_AUDIO_CODECS)
-
-
-def _video_size(path, ffmpeg):
-    """((width, height), fps) of the first video stream, or ((0, 0), 30.0)."""
-    import subprocess
-    try:
-        out = subprocess.run([ffmpeg, '-hide_banner', '-i', path], capture_output=True, text=True,
-                             errors='replace', timeout=60).stderr
-    except Exception:
-        return (0, 0), 30.0
-    m = re.search(r'Video: .*?(\d{2,5})x(\d{2,5})', out)
-    f = re.search(r'([\d.]+) fps', out)
-    return (int(m.group(1)), int(m.group(2))) if m else (0, 0), float(f.group(1)) if f else 30.0
-
-
-def _run_ffmpeg(cmd, duration, progress_hook, cancel_event, tmp):
-    """Runs one ffmpeg conversion with progress. Returns (ok, last stderr lines)."""
-    import subprocess
-    import threading as _t
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace')
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            encoding='utf-8', errors='replace')
+    _children.add(proc)
     err_tail = []
+    position = [0]
 
     def read_err():
         for line in proc.stderr:
             err_tail.append(line)
             del err_tail[:-60]
 
-    _t.Thread(target=read_err, daemon=True).start()
-    last = 0.0
-    try:
+    def read_out():
         for line in proc.stdout:
-            if cancel_event and cancel_event.is_set():
-                proc.kill()
-                raise yt_dlp.utils.DownloadCancelled("Download cancelled by user")
-            if line.startswith('out_time_us=') and duration > 0 and progress_hook:
+            if line.startswith('out_time_us='):
                 try:
-                    pct = min(99.0, int(line.split('=', 1)[1]) / 1e6 / duration * 100)
+                    position[0] = max(position[0], int(line.split('=', 1)[1]))
                 except ValueError:
-                    continue
-                if pct - last >= 1:
-                    last = pct
+                    pass   # "N/A" before the first frame
+
+    readers = [threading.Thread(target=f, daemon=True) for f in (read_err, read_out)]
+    for t in readers:
+        t.start()
+
+    def signal_child(name):
+        if hasattr(signal, name):
+            try:
+                proc.send_signal(getattr(signal, name))
+            except OSError:
+                pass
+
+    shown, seen, idle, paused, before = 0.0, 0, 0.0, False, time.monotonic()
+    try:
+        while True:
+            try:
+                proc.wait(0.2)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if cancel_event and cancel_event.is_set():
+                raise yt_dlp.utils.DownloadCancelled("Download cancelled by user")
+            want_pause = bool(pause_event) and not pause_event.is_set()
+            if want_pause != paused:
+                paused = want_pause
+                signal_child('SIGSTOP' if paused else 'SIGCONT')
+            # A sleeping phone must not look like a stuck conversion, so one step counts 1 s at most.
+            now = time.monotonic()
+            step, before = min(now - before, 1.0), now
+            if position[0] != seen:
+                seen, idle = position[0], 0.0
+            elif not paused:
+                idle += step
+            done = seen / 1e6 / duration if duration > 0 else 0
+            if progress_hook and duration > 0 and not paused:
+                pct = min(99.0, done * 100)
+                if pct - shown >= 1:
+                    shown = pct
                     progress_hook({'status': 'converting', 'percent': pct})
-        code = proc.wait()
+            # Near the end ffmpeg rewrites the whole file once (faststart) without reporting it.
+            if idle > (stall_seconds if done < 0.97 else max(stall_seconds, 600)):
+                proc.kill()
+                proc.wait()
+                return False, f"stopped: no progress for {int(idle)}s\n" + ''.join(err_tail)[-2000:]
     except BaseException:
         proc.kill()
+        try:
+            proc.wait(5)
+        except Exception:
+            pass
         _remove_quietly(tmp)
         raise
-    return code == 0 and os.path.isfile(tmp) and os.path.getsize(tmp) > 0, ''.join(err_tail)[-2500:]
+    finally:
+        _children.discard(proc)
+        for t in readers:
+            t.join(2)
+        if not any(t.is_alive() for t in readers):
+            proc.stdout.close()
+            proc.stderr.close()
+    ok = proc.returncode == 0 and os.path.isfile(tmp) and os.path.getsize(tmp) > 0
+    return ok, ''.join(err_tail)[-2500:]
 
 
 def _remove_quietly(path):
@@ -852,64 +954,204 @@ def _remove_quietly(path):
         pass
 
 
-def make_compatible(path, ffmpeg=None, progress_hook=None, cancel_event=None):
+def _video_seconds(path, ffmpeg, stream, cancel_event=None):
+    """How long the video stream itself really is (a truncated one can hide behind full audio)."""
+    import subprocess
+    try:
+        out = subprocess.run([ffmpeg, '-hide_banner', '-nostdin', '-loglevel', 'error', '-i', path,
+                              '-map', f'0:v:{stream}', '-c', 'copy', '-progress', 'pipe:1', '-nostats',
+                              '-f', 'null', '-'], capture_output=True, encoding='utf-8', errors='replace',
+                             timeout=300).stdout
+        times = re.findall(r'^out_time_us=(\d+)', out, re.M)
+        return int(times[-1]) / 1e6 if times else 0.0
+    except Exception:
+        return 0.0
+
+
+def _looks_the_same(original, converted, ffmpeg, stream, seconds):
+    """Compares a few frames, so a phone chip that writes a green or garbled picture is caught."""
+    import subprocess
+    at = f'{max(0.0, seconds / 2):.2f}'
+    try:
+        err = subprocess.run([ffmpeg, '-hide_banner', '-nostdin', '-ss', at, '-i', original, '-ss', at, '-i', converted,
+                              '-filter_complex', f'[0:v:{stream}]scale=160:90,format=yuv420p[a];'
+                              '[1:v:0]scale=160:90,format=yuv420p[b];[a][b]ssim',
+                              '-frames:v', '8', '-an', '-f', 'null', '-'],
+                             capture_output=True, encoding='utf-8', errors='replace', timeout=120).stderr
+    except Exception:
+        return True
+    score = re.search(r'SSIM.*All:([\d.]+)', err)
+    return not score or float(score.group(1)) >= 0.6
+
+
+def _why_not_converted(path, tmp, ffmpeg, info, by_chip):
+    """Checks a converted file. Returns a reason when it must not replace the original."""
+    result = probe_media(tmp, ffmpeg)
+    if result['vcodec'] not in PLAYABLE_VIDEO_CODECS:
+        return 'the result is not H.264'
+    if info['acodec'] and not result['acodec']:
+        return 'the sound is missing'
+    wanted = _video_seconds(path, ffmpeg, info['video'])
+    got = _video_seconds(tmp, ffmpeg, result['video'])
+    if wanted and got < wanted * 0.97 - 1:
+        return f'the result is too short ({got:.0f}s of {wanted:.0f}s)'
+    if by_chip and not _looks_the_same(path, tmp, ffmpeg, info['video'], got):
+        return 'the picture is damaged'
+    return None
+
+
+def make_compatible(path, ffmpeg=None, progress_hook=None, cancel_event=None, pause_event=None):
     """Converts path in place to an MP4 with H.264 video and AAC audio, if it is not one already.
 
     Speed matters on phones, so the video is first encoded on the phone's own video chip
-    (MediaCodec, many times faster than software). If that chip is missing or fails, the
-    software encoder (libx264, superfast) takes over, so the download always ends with a
-    playable file. Returns the path of the playable file. Raises DownloadCancelled when cancelled.
+    (MediaCodec, many times faster than software). If that chip is missing, stalls or writes a
+    bad file, the software encoder (libx264, superfast) takes over. Subtitles and cover art are
+    kept. Returns the path of the playable file. Raises DownloadCancelled when cancelled and
+    ConversionSkipped when the original was kept (it is still there, untouched).
     """
     ffmpeg = ffmpeg or get_ffmpeg_path()
-    vcodec, acodec, duration = probe_codecs(path, ffmpeg)
-    if vcodec is None:
-        return path
-    video_ok = vcodec in PLAYABLE_VIDEO_CODECS
-    audio_ok = acodec is None or acodec in PLAYABLE_AUDIO_CODECS
+    info = probe_media(path, ffmpeg)
+    if info['video'] is None:
+        return path   # sound only (perhaps with a cover picture): nothing to convert
+    video_ok = info['vcodec'] in PLAYABLE_VIDEO_CODECS
+    audio_ok = info['acodec'] is None or info['acodec'] in PLAYABLE_AUDIO_CODECS
     base, ext = os.path.splitext(path)
     if video_ok and audio_ok and ext.lower() == '.mp4':
         return path
+    if info['hdr'] and not video_ok:
+        # Turning HDR into normal video needs tone mapping; without it the colours look washed out.
+        raise ConversionSkipped("Saved in HDR, as the site sent it. Some apps can't play it.")
+    try:
+        room = shutil.disk_usage(os.path.dirname(os.path.abspath(path))).free
+        if room < os.path.getsize(path) * 2 + 50 * 1048576:
+            raise ConversionSkipped("Saved as the site sent it: there wasn't enough free space to convert it. "
+                                    "Some apps can't play it.")
+    except OSError:
+        pass
+
     tmp = base + '.converting.mp4'
-    head = [ffmpeg, '-hide_banner', '-nostdin', '-y']
-    inputs = ['-i', path, '-map', '0:v:0', '-map', '0:a:0?']
+    head = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-i', path,
+            '-map', f"0:v:{info['video']}", '-map', '0:a:0?']
+    extras = []
+    if info['cover'] is not None:
+        extras += ['-map', f"0:v:{info['cover']}", '-c:v:1', 'copy', '-disposition:v:1', 'attached_pic']
+    if info['subtitles']:
+        extras += ['-map', '0:s?', '-c:s', 'mov_text']
     tail = (['-c:a', 'copy'] if audio_ok else ['-c:a', 'aac', '-b:a', '160k'])
     tail += ['-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', tmp]
 
     if video_ok:
-        attempts = [('copy', head + inputs + ['-c:v', 'copy'] + tail)]
+        ways = [('copy', ['-c:v:0', 'copy'], 120)]
     else:
-        (w, h), fps = _video_size(path, ffmpeg)
+        w, h, fps = info['width'], info['height'], info['fps']
+        # H.264 needs an even width and height.
+        even = [] if w and h and not (w % 2 or h % 2) else ['-filter:v:0', 'scale=trunc(iw/2)*2:trunc(ih/2)*2']
         # Bitrate for the hardware encoder (it has no quality setting): about what the site
         # used for this size, with a floor so small videos stay sharp.
         kbps = max(1500, min(20000, int(w * h * max(fps, 24) * 0.08 / 1000))) if w and h else 6000
-        attempts = [
-            ('phone chip', head + inputs + [
-                '-c:v', 'h264_mediacodec', '-ndk_codec', '1', '-pix_fmt', 'nv12',
-                '-b:v', f'{kbps}k', '-g', str(int(round(fps or 30)) * 2)] + tail),
-            ('software', head + inputs + [
-                '-c:v', 'libx264', '-preset', 'superfast', '-crf', '23', '-pix_fmt', 'yuv420p',
-                '-profile:v', 'high', '-level', '4.1'] + tail),
+        ways = [
+            ('phone chip', even + ['-c:v:0', 'h264_mediacodec', '-ndk_codec', '1', '-pix_fmt:v:0', 'nv12',
+                                   '-b:v:0', f'{kbps}k', '-g:v:0', str(int(round(fps)) * 2)], 45),
+            ('software', even + ['-c:v:0', 'libx264', '-preset', 'superfast', '-crf', '23',
+                                 '-pix_fmt:v:0', 'yuv420p', '-profile:v:0', 'high'], 240),
         ]
+    attempts = [(name, video + extras, stall) for name, video, stall in ways]
+    if extras:   # rather lose an odd subtitle track or cover than the whole conversion
+        name, video, stall = ways[-1]
+        attempts.append((name + ', without subtitles and cover', video, stall))
 
-    errors = []
-    for name, cmd in attempts:
-        log_error(f"converting to H.264/AAC ({vcodec}/{acodec}) with {name}: {os.path.basename(path)}")
-        ok, err = _run_ffmpeg(cmd, duration, progress_hook, cancel_event, tmp)
-        if ok and probe_codecs(tmp, ffmpeg)[0] in PLAYABLE_VIDEO_CODECS:
-            log_error(f"conversion done with {name}")
+    started = time.monotonic()
+    for name, options, stall in attempts:
+        log_error(f"converting {info['vcodec']}/{info['acodec']} {info['width']}x{info['height']} "
+                  f"{info['duration']:.0f}s to H.264/AAC with {name}")
+        ok, err = _run_ffmpeg(head + options + tail, info['duration'], progress_hook, cancel_event, tmp,
+                              pause_event, stall)
+        problem = _why_not_converted(path, tmp, ffmpeg, info, name == 'phone chip') if ok else (err.strip() or 'failed')
+        if cancel_event and cancel_event.is_set():
+            _remove_quietly(tmp)
+            raise yt_dlp.utils.DownloadCancelled("Download cancelled by user")
+        if not problem:
+            log_error(f"conversion done with {name} in {time.monotonic() - started:.0f}s")
             break
         _remove_quietly(tmp)
-        errors.append(f"{name}: {err}")
-        log_error(f"{name} could not convert, trying the next way: {err[-2500:]}")
+        problem = problem.replace(path, '<file>').replace(tmp, '<file>')
+        log_error(f"{name} could not convert: {problem[-1200:]}")
     else:
-        log_error("conversion failed: " + ' | '.join(errors)[-1500:])
-        raise RuntimeError("Couldn't convert the video to a format every phone plays. Please try again.")
+        raise ConversionSkipped("Saved as the site sent it: this video couldn't be converted. Some apps can't play it.")
 
     final = base + '.mp4'
     os.replace(tmp, final)
     if os.path.abspath(final) != os.path.abspath(path):
         _remove_quietly(path)
     return final
+
+
+# ---- file names
+#
+# While a video downloads its name carries a tag that belongs to this exact request (link,
+# quality, clip, options): "Title [3f9a0c12].mp4". Two videos with the same title can so never
+# be mistaken for each other, and an interrupted download still resumes. When it is finished
+# the file gets its plain name, "Title.mp4", or "Title (2).mp4" when that one is taken.
+
+def request_tag(*parts):
+    import hashlib
+    return hashlib.sha256('\n'.join(str(p) for p in parts).encode('utf-8', 'replace')).hexdigest()[:10]
+
+
+def _give_final_name(path, tag):
+    """Renames "Title [tag].mp4" to the first free plain name. Returns the new path."""
+    folder, name = os.path.split(path)
+    stem, ext = os.path.splitext(name)
+    stem = stem.replace(f' [{tag}]', '').strip() or 'Video'
+    for n in range(1, 1000):
+        target = os.path.join(folder, f"{stem}{f' ({n})' if n > 1 else ''}{ext}")
+        if os.path.exists(target):
+            continue
+        try:
+            os.rename(path, target)
+            return target
+        except OSError:
+            continue   # a name Android refuses, e.g. a file left by an earlier install
+    return path
+
+
+def _saved_file(tag, remember=None):
+    """The file an identical request already saved, if it is still there (see remember)."""
+    import updater
+    store = os.path.join(updater.get_local_appdata_dir(), 'saved.json')
+    try:
+        with open(store, 'r', encoding='utf-8') as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        saved = {}
+    try:
+        if remember:
+            saved.pop(tag, None)
+            saved[tag] = [remember, os.path.getsize(remember)]
+            with open(store + '.tmp', 'w', encoding='utf-8') as f:
+                json.dump(dict(list(saved.items())[-300:]), f)
+            os.replace(store + '.tmp', store)
+            return remember
+        path, size = saved.get(tag) or (None, 0)
+        return path if path and os.path.getsize(path) == size else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _remove_request_files(folder, tag):
+    """Removes everything a cancelled request left in its folder (parts, streams, thumbnails)."""
+    import glob
+    for path in glob.glob(os.path.join(glob.escape(folder), f'*[[]{tag}]*')):
+        _remove_quietly(path)
+
+
+def remove_stale_conversions(folder):
+    """Deletes half-converted files left when the app was killed. Call before any download starts."""
+    import glob
+    root = glob.escape(folder)
+    for pattern in ('*.converting.mp4', os.path.join('*', '*.converting.mp4')):
+        for path in glob.glob(os.path.join(root, pattern)):
+            _remove_quietly(path)
 
 
 def download_media(url, media_type, quality_option, output_path, progress_hook=None,
@@ -938,7 +1180,13 @@ def download_media(url, media_type, quality_option, output_path, progress_hook=N
         output_path = os.path.join(output_path, platform_folder_name(url, platform_folder))
         os.makedirs(output_path, exist_ok=True)
     ffmpeg_exe = get_ffmpeg_path()
-    outtmpl = os.path.join(output_path, '%(title).150B.%(ext)s')
+    tag = request_tag(url, media_type, quality_option, container, clip_start or '', clip_end or '',
+                      bool(embed_subtitles), bool(embed_metadata), bool(compatible), output_path)
+    already = _saved_file(tag)
+    if already:
+        return {"success": True, "file_path": os.path.abspath(already), "file_size": os.path.getsize(already),
+                "title": re.sub(r' \(\d+\)$', '', os.path.splitext(os.path.basename(already))[0])}
+    outtmpl = os.path.join(output_path, f'%(title).150B [{tag}].%(ext)s')
     
     ydl_opts = {
         'outtmpl': outtmpl,
@@ -992,12 +1240,8 @@ def download_media(url, media_type, quality_option, output_path, progress_hook=N
 
     downloaded_files = []
     postprocessed_files = []
-    partial_files = set()   # every file name seen while downloading, for cleanup on cancel
 
     def internal_hook(d):
-        for key in ('filename', 'tmpfilename'):
-            if d.get(key):
-                partial_files.add(d[key])
         if d.get('status') == 'finished':
             fn = d.get('filename')
             if fn and fn not in downloaded_files:
@@ -1049,6 +1293,7 @@ def download_media(url, media_type, quality_option, output_path, progress_hook=N
     audio_ext = 'wav' if q_upper == 'WAV' else ('m4a' if q_upper == 'M4A' else 'mp3')
     final_ext = audio_ext if media_type == 'audio' else container
     final_file = None
+    note = None
 
     try:
         # Single-pass extract_info with download=True completely eliminates duplicate network requests
@@ -1088,8 +1333,20 @@ def download_media(url, media_type, quality_option, output_path, progress_hook=N
                     break
 
         if compatible and media_type == 'video' and container == 'mp4' and final_file:
-            final_file = make_compatible(final_file, ffmpeg_exe, progress_hook, cancel_event)
+            try:
+                final_file = make_compatible(final_file, ffmpeg_exe, progress_hook, cancel_event, pause_event)
+            except ConversionSkipped as e:
+                note = str(e)
+            except (OSError, ValueError) as e:
+                log_error(f"conversion stopped: {type(e).__name__}")
+                note = "Saved as the site sent it: this video couldn't be converted. Some apps can't play it."
 
+        if cancel_event and cancel_event.is_set():
+            raise yt_dlp.utils.DownloadCancelled("Download cancelled by user")
+        if final_file:
+            final_file = _give_final_name(final_file, tag)
+            if not note:
+                _saved_file(tag, remember=os.path.abspath(final_file))
         file_size = None
         if final_file:
             try:
@@ -1100,48 +1357,17 @@ def download_media(url, media_type, quality_option, output_path, progress_hook=N
             "success": True,
             "file_path": os.path.abspath(final_file) if final_file else None,
             "file_size": file_size,
-            "title": (info or {}).get('title')
+            "title": (info or {}).get('title'),
+            "note": note,
         }
     except yt_dlp.utils.DownloadCancelled:
-        _cleanup_partial_files(partial_files | set(downloaded_files))
+        _remove_request_files(output_path, tag)
         return {"cancelled": True}
     except Exception:
         if cancel_event and cancel_event.is_set():
-            _cleanup_partial_files(partial_files | set(downloaded_files))
+            _remove_request_files(output_path, tag)
             return {"cancelled": True}
         raise
-
-# yt-dlp stream files waiting to be merged, e.g. "Title.f401.mp4", "Title.f251-drc.webm", "Title.fhls-720p.mp4"
-_FORMAT_PART_RE = re.compile(r"\.f(\d[\w-]*|hls-[\w-]+|dash-[\w-]+)\.[A-Za-z0-9]+$")
-
-
-def _cleanup_partial_files(files):
-    """Removes what a cancelled download leaves behind.
-
-    That is .part/.ytdl files, fragment pieces, and finished single streams
-    (like 'Title.f401.mp4') that were waiting to be merged. A finished, merged
-    file is never touched.
-    """
-    import glob
-    targets = set()
-    for fp in files:
-        if not fp:
-            continue
-        base = fp[:-5] if fp.endswith('.part') else fp
-        targets.update({fp, base + '.part', base + '.ytdl', fp + '.ytdl'})
-        targets.update(glob.glob(glob.escape(base) + '.part-Frag*'))
-        targets.update(glob.glob(glob.escape(fp) + '-Frag*'))
-    for path in targets:
-        name = os.path.basename(path)
-        removable = (name.endswith(('.part', '.ytdl')) or '.part-Frag' in name or '-Frag' in name
-                     or _FORMAT_PART_RE.search(name))
-        if not removable:
-            continue
-        try:
-            if os.path.isfile(path):
-                os.remove(path)
-        except OSError:
-            pass
 
 def download_bulk_queue(items, media_type, quality_option, output_path,
                         overall_hook=None, item_hook=None, cancel_event=None,
@@ -1208,7 +1434,8 @@ def download_bulk_queue(items, media_type, quality_option, output_path,
                     quality=quality_option,
                     file_path=fp,
                     url=url,
-                    duration=item.get('duration')
+                    duration=item.get('duration'),
+                    container=container,
                 )
         except Exception as e:
             if cancel_event and cancel_event.is_set():

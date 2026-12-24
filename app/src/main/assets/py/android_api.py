@@ -9,6 +9,7 @@ only the Windows-specific pieces are swapped out here:
   - no desktop browsers to read cookies from; only an imported cookies.txt
   - clipboard, folders, playing files and updates are handled by the Kotlin side
 """
+import itertools
 import json
 import os
 import re
@@ -19,9 +20,11 @@ import time
 import updater
 import downloader
 import download_queue
+import husnexa_extractors
 
 ANALYZE_TIMEOUT_SECONDS = 75
 ANALYZE_BULK_TIMEOUT_SECONDS = 150
+OPEN_PAGE_TIMEOUT_SECONDS = 35
 
 
 # ---------------------------------------------------------------- Android patches
@@ -90,7 +93,15 @@ class AndroidApi:
         self._queue = download_queue.DownloadQueue(
             self._run_queue_job, self._push_queue_state, gate=self._download_gate
         )
-        # Bulk downloads record history inside downloader.py; tell Android about each new file too.
+        try:
+            downloader.remove_stale_conversions(self.get_default_download_dir())
+        except Exception:
+            pass
+        self._page_calls = {}
+        self._page_ids = itertools.count(1)
+        husnexa_extractors.open_page = self._open_page
+        # Every download records its history in Python, so none is lost when the page
+        # is closed meanwhile; tell Android about each new file too.
         original_append = downloader.append_to_history
 
         def append_and_scan(*args, **kwargs):
@@ -104,6 +115,24 @@ class AndroidApi:
 
     def _js(self, code, key=None):
         self._send({"type": "js", "code": code, "key": key})
+
+    def _open_page(self, url):
+        """Asks Android to open url in the phone's browser; (status, address, html) or None."""
+        call_id, answered, answer = next(self._page_ids), threading.Event(), []
+        self._page_calls[call_id] = (answered, answer)
+        try:
+            self._send({"type": "event", "name": "open_page", "value": {"id": call_id, "url": url}})
+            answered.wait(OPEN_PAGE_TIMEOUT_SECONDS)
+        finally:
+            self._page_calls.pop(call_id, None)
+        return tuple(answer) if answer and answer[0] else None
+
+    def page_opened(self, call_id, status, url, html):
+        """Android's answer to _open_page."""
+        call = self._page_calls.get(call_id)
+        if call:
+            call[1].extend((status, url, html))
+            call[0].set()
 
     def _scan(self, path):
         if path and os.path.isfile(path):
@@ -165,7 +194,7 @@ class AndroidApi:
     def set_cookie_browser(self, browser_name):
         browser = str(browser_name).lower()
         if browser not in ("none", "file"):
-            return {"error": "On Android, sign in by importing a cookies.txt file."}
+            return {"error": "Sign in under Settings → Sign-in."}
         changes = {"cookie_browser": browser}
         if browser == "none":
             changes["auto_cookies"] = False
@@ -220,7 +249,7 @@ class AndroidApi:
         thread.start()
         thread.join(seconds)
         if thread.is_alive():
-            downloader.log_error(f"analysis timed out after {seconds}s: {url}")
+            downloader.log_error(f"analysis timed out after {seconds}s: {downloader.detect_platform(url)}")
             return {"error": "This is taking too long. Check your internet connection and try again."}
         return box.get("result", {"error": "Analysis failed."})
 
@@ -307,7 +336,7 @@ class AndroidApi:
 
     def download_single(self, url, media_type, quality, output_dir, is_turbo,
                         clip_start=None, clip_end=None, embed_subtitles=False, embed_metadata=False,
-                        cookie_browser=None):
+                        cookie_browser=None, info=None):
         if not self._download_gate.acquire(blocking=False):
             return {"error": "Another download is running. Add this one to the queue instead."}
         try:
@@ -331,7 +360,15 @@ class AndroidApi:
             )
             if res and res.get("cancelled"):
                 return {"cancelled": True}
-            self._scan((res or {}).get("file_path"))
+            if res and res.get("success"):
+                info = info if isinstance(info, dict) else {}
+                downloader.append_to_history(
+                    title=info.get("title") or res.get("title"),
+                    platform=info.get("platform") or downloader.detect_platform(url),
+                    media_type=media_type, quality=quality, file_path=res.get("file_path"), url=url,
+                    duration=info.get("duration"), thumbnail=info.get("thumbnail"),
+                    container=file_opts["container"], format_label=info.get("format"),
+                )
             return res
         except Exception as e:
             if self._cancel_event.is_set():
@@ -414,7 +451,7 @@ class AndroidApi:
                 self._queue.update(job["id"], title=title)
             if d.get("status") == "converting":
                 self._queue.update(job["id"], percent=round(float(d.get("percent") or 0), 1),
-                                   size="Converting for all phones", speed="", eta="")
+                                   converting=True, size="", speed="", eta="")
             if d.get("status") == "downloading":
                 now = time.monotonic()
                 if now - state["last"] >= 0.6:
@@ -457,6 +494,8 @@ class AndroidApi:
                 quality=job["quality"],
                 file_path=res.get("file_path"),
                 url=job["url"],
+                thumbnail=job.get("thumbnail"),
+                container=self._file_opts(settings)["container"],
             )
         return res
 
@@ -498,6 +537,7 @@ class AndroidApi:
     def clear_history(self):
         try:
             downloader.save_history([])
+            downloader._remove_quietly(os.path.join(updater.get_local_appdata_dir(), "saved.json"))
             return {"success": True}
         except Exception as e:
             return {"error": str(e)}

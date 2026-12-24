@@ -1,7 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- The only files other apps can be handed a link to. -->
 <paths>
-    <external-path name="external" path="." />
-    <files-path name="files" path="." />
+    <external-path name="downloads" path="Download/Husnexa/" />
+    <!-- Opening a WhatsApp status before saving it (Android 10 and older). -->
+    <external-path name="wa_new" path="Android/media/com.whatsapp/WhatsApp/Media/.Statuses/" />
+    <external-path name="wab_new" path="Android/media/com.whatsapp.w4b/WhatsApp Business/Media/.Statuses/" />
+    <external-path name="wa_old" path="WhatsApp/Media/.Statuses/" />
+    <external-path name="wab_old" path="WhatsApp Business/Media/.Statuses/" />
     <!-- Downloaded app updates (cache/updates) handed to Android's installer. -->
     <cache-path name="updates" path="updates/" />
 </paths>
