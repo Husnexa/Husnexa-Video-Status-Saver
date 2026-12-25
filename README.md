@@ -109,6 +109,8 @@ and [FFmpeg](https://ffmpeg.org).
 
 Questions, problems or ideas: email **[support@husnexa.pk](mailto:support@husnexa.pk)** or [open an issue](https://github.com/Husnexa/Husnexa-Video-Status-Saver/issues).
 
+Website: **[husnexa.pk/apps/video-status-saver](https://husnexa.pk/apps/video-status-saver/)**
+
 ## License
 
 Husnexa: Video & Status Saver — Copyright © 2026 M.Husnan
