@@ -825,11 +825,14 @@
       show($('appUpdNotes'), !!app.notes);
       show($('appUpdInstall'), true);
       show($('settingsDot'), true);
+      $('homeUpdateVer').textContent = `Husnexa ${app.latest} (you have ${app.current})`;
+      show($('homeUpdate'), true);
       if (!loud) offerAppUpdate(app);
     } else {
       $('appUpdState').textContent = `Version ${app.current} · up to date`;
       show($('appUpdInstall'), false);
       show($('appUpdNotes'), false);
+      show($('homeUpdate'), false);
       if (loud) toast('Husnexa is up to date', 'success');
     }
   }
@@ -852,10 +855,22 @@
     confirmSheet(`Husnexa ${app.latest} is available (you have ${app.current}).${notes ? '\n\n' + notes : ''}`,
       'Update now', 'Later', false).then((yes) => {
       if (!yes) { toast('You can update any time in Settings → Updates'); return; }
-      go('settings');
-      $('appUpdInstall').click();
+      startAppUpdate();
     });
   }
+
+  // Opens Settings at the update box, where the progress shows, and starts the download.
+  function startAppUpdate() {
+    go('settings');
+    $('appUpdInstall').click();
+    setTimeout(() => $('appUpdBar').scrollIntoView({ block: 'center' }), 250);
+  }
+
+  // The card on the main screen stays until the update is installed.
+  $('homeUpdateBtn').addEventListener('click', () => {
+    if (state.downloading || state.queueActive) { toast('A download is running. Update when it has finished.'); return; }
+    startAppUpdate();
+  });
 
   $('appUpdInstall').addEventListener('click', async () => {
     const b = $('appUpdInstall');

@@ -104,6 +104,11 @@ main { padding: 14px 14px calc(var(--tabbar) + var(--safe-b) + 90px); }
 .btn.ghost { background: var(--card-2); border: 1px solid var(--line); }
 .btn.danger { background: rgba(248, 113, 113, 0.12); color: var(--danger); border: 1px solid rgba(248, 113, 113, 0.35); }
 .btn.small { min-height: 36px; padding: 0 12px; font-size: 13px; border-radius: 11px; }
+.card.home-update { flex-direction: row; align-items: center; justify-content: space-between; gap: 12px; border-color: var(--tint-line); }
+.home-update-text { flex: 1; min-width: 0; line-height: 1.35; }
+.home-update-text b, .home-update-text span { display: block; }
+.home-update-text span { color: var(--muted); font-size: 13px; }
+.home-update .btn { flex: none; }
 .btn.big { min-height: 52px; font-size: 16px; }
 
 /* ---------- input ---------- */
@@ -345,6 +350,7 @@ select { background: var(--card-2); border: 1px solid var(--line); border-radius
 .no-gap .topbar > :not(.hidden) ~ :not(.hidden) { margin-top: 0; margin-left: 12px; }
 .no-gap .chip > :not(.hidden) ~ :not(.hidden) { margin-top: 0; margin-left: 8px; }
 .no-gap .card.status-card > :not(.hidden) ~ :not(.hidden) { margin-top: 0; margin-left: 12px; }
+.no-gap .card.home-update > :not(.hidden) ~ :not(.hidden) { margin-top: 0; margin-left: 12px; }
 .no-gap .card.err-card > :not(.hidden) ~ :not(.hidden) { margin-top: 0; margin-left: 12px; }
 .no-gap .seg > :not(.hidden) ~ :not(.hidden) { margin-top: 0; margin-left: 4px; }
 .no-gap .switch-row > :not(.hidden) ~ :not(.hidden) { margin-top: 0; margin-left: 12px; }

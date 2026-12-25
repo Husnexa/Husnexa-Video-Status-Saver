@@ -82,8 +82,8 @@ while the download engine sets itself up.
 ## Updates
 
 When a new version is published on the [Releases](https://github.com/Husnexa/Husnexa-Video-Status-Saver/releases)
-page, the app shows **"Husnexa x.y is available — Update now"** the next time it opens. One tap downloads
-and installs it; your history and settings stay. You can also check any time under
+page, the app shows **"Husnexa x.y is available — Update now"** the next time it opens, and an update card
+stays on the main screen until you install it. One tap downloads and installs it; your history and settings stay. You can also check any time under
 **Settings → Updates**.
 
 ## Privacy
