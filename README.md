@@ -113,7 +113,7 @@ Website: **[husnexa.pk/apps/video-status-saver](https://husnexa.pk/apps/video-st
 
 ## License
 
-Husnexa: Video & Status Saver — Copyright © 2026 M.Husnan
+Husnexa: Video & Status Saver — Copyright © 2026 M. Husnan
 
 Free software under the [GNU General Public License v3.0](LICENSE).
 
