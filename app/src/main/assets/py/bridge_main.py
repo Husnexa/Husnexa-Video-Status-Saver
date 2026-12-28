@@ -44,6 +44,8 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     api = android_api.AndroidApi(send)
     send({"type": "event", "name": "ready", "value": android_api.engine_info()})
+    # Load the parts most links need now, so the first link is read without that wait.
+    threading.Thread(target=android_api.warm_up, daemon=True).start()
 
     def handle(request):
         req_id = request.get("id")

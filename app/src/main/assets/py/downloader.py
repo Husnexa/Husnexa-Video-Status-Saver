@@ -4,6 +4,7 @@ import re
 import json
 import time
 import shutil
+import signal
 import threading
 import contextlib
 from datetime import datetime
@@ -505,6 +506,234 @@ def is_playlist_url(url):
     query = parse_qs(parsed.query)
     return "list" in query and "v" not in query
 
+# ---- reading a link quickly, and only once
+#
+# yt-dlp normally solves YouTube's player puzzle in JavaScript, which takes a phone 7 seconds or
+# more. Without a JavaScript runtime yt-dlp uses its own clients that need no puzzle and give the
+# same qualities, so that is tried first; anything unusual is read again the full way.
+# YouTube's visitor id and X's guest token are kept too, so a link needs one request, not three.
+#
+# What "Analyze" read is kept for a while, so "Download" starts at once instead of reading the
+# link again. The addresses in it expire: when one no longer works, the link is read afresh.
+RECENT_SECONDS = 30 * 60
+RECENT_MAX = 8
+_recent = {}
+_recent_lock = threading.Lock()
+
+
+def _recent_key(url, cookie_source):
+    return url, cookie_source or '', getattr(_net, 'family', None)
+
+
+def _remember_link(url, cookie_source, ydl, info):
+    """Keeps what was read from a link with one video. Lists are always read again."""
+    if not info or 'entries' in info or info.get('is_live'):
+        return
+    try:
+        entry = (time.monotonic(), json.dumps(ydl.sanitize_info(info, remove_private_keys=True)), list(ydl.cookiejar))
+    except (TypeError, ValueError):
+        return
+    with _recent_lock:
+        for address in {url, info.get('webpage_url') or url}:
+            key = _recent_key(address, cookie_source)
+            _recent.pop(key, None)
+            _recent[key] = entry
+        while len(_recent) > RECENT_MAX * 2:
+            del _recent[next(iter(_recent))]
+
+
+def _recall_link(url, cookie_source):
+    """(info, cookies) read from this link a moment ago, or None."""
+    with _recent_lock:
+        entry = _recent.get(_recent_key(url, cookie_source))
+    if not entry or time.monotonic() - entry[0] > RECENT_SECONDS:
+        return None
+    return json.loads(entry[1]), entry[2]
+
+
+def _forget_link(url, cookie_source):
+    with _recent_lock:
+        _recent.pop(_recent_key(url, cookie_source), None)
+
+
+VISITOR_DAYS = 1
+GUEST_TOKEN_SECONDS = 45 * 60
+BIG_READY_FILE = 40 * 1024 * 1024
+_quick = threading.local()
+_guest_token = [None, 0.0]
+_visitor = {}
+
+
+def _visitor_file():
+    import updater
+    return os.path.join(updater.get_local_appdata_dir(), 'visitor.json')
+
+
+def _visitor_id():
+    if not _visitor:
+        try:
+            with open(_visitor_file(), 'r', encoding='utf-8') as f:
+                saved = json.load(f)
+            _visitor.update(id=str(saved['id']), at=float(saved['at']))
+        except (OSError, ValueError, KeyError, TypeError):
+            _visitor.update(id=None, at=0.0)
+    fresh = 0 <= time.time() - _visitor['at'] < VISITOR_DAYS * 86400
+    return _visitor['id'] if fresh else None
+
+
+def _set_visitor_id(value):
+    _visitor.update(id=value, at=time.time() if value else 0.0)
+    try:
+        with open(_visitor_file(), 'w', encoding='utf-8') as f:
+            json.dump(_visitor, f)
+    except OSError:
+        pass
+
+
+def _prepare_quick_extractors():
+    """Lets quick reads reuse the ids and leave out X's streaming lists. Other reads are untouched."""
+    from yt_dlp.extractor.twitter import TwitterBaseIE
+    from yt_dlp.extractor.youtube import YoutubeIE
+    if getattr(YoutubeIE, '_hx_quick', False):
+        return
+    read_visitor = YoutubeIE._extract_visitor_data
+    read_players = YoutubeIE._extract_player_responses
+    fetch_token = TwitterBaseIE._fetch_guest_token
+    read_variant = TwitterBaseIE._extract_variant_formats
+
+    def visitor(self, *args):
+        value = read_visitor(self, *args)
+        if value and getattr(_quick, 'site', None) == 'YouTube':
+            _quick.visitor = value
+        return value
+
+    def players(self, *args, **kwargs):
+        answer = read_players(self, *args, **kwargs)
+        # Without the web page yt-dlp doesn't fill in the channel's name, but it is in here.
+        if getattr(_quick, 'site', None) == 'YouTube':
+            try:
+                _quick.author = next((p['videoDetails']['author'] for p in answer[0]
+                                      if (p.get('videoDetails') or {}).get('author')), None)
+            except (TypeError, KeyError, AttributeError, IndexError):
+                pass
+        return answer
+
+    def token(self, *args, **kwargs):
+        if getattr(_quick, 'site', None) != 'X (Twitter)':
+            return fetch_token(self, *args, **kwargs)
+        if not _guest_token[0] or time.monotonic() - _guest_token[1] > GUEST_TOKEN_SECONDS:
+            _guest_token[:] = fetch_token(self, *args, **kwargs), time.monotonic()
+        return _guest_token[0]
+
+    def variant(self, item, *args, **kwargs):
+        # Broadcasts have only a streaming list and don't come through here, so they keep it.
+        if (getattr(_quick, 'site', None) == 'X (Twitter)' and not _quick.streams
+                and '.m3u8' in str(item.get('url'))):
+            return [], {}
+        return read_variant(self, item, *args, **kwargs)
+
+    YoutubeIE._extract_visitor_data = visitor
+    YoutubeIE._extract_player_responses = players
+    TwitterBaseIE._fetch_guest_token = token
+    TwitterBaseIE._extract_variant_formats = variant
+    YoutubeIE._hx_quick = True
+
+
+def _quick_attempts(site):
+    """yt-dlp options for each quick way to read a link, quickest first."""
+    if site == 'X (Twitter)':
+        return [{}, {}]   # the ready files, then the streaming lists some posts only have
+    if site != 'YouTube':
+        return []
+    ways = [{'youtube': {'skip': ['hls', 'dash']}}]
+    visitor = _visitor_id()
+    if visitor:
+        ways.insert(0, {'youtube': {'skip': ['hls', 'dash'], 'visitor_data': [visitor],
+                                    'player_skip': ['webpage', 'configs', 'js', 'initial_data']}})
+    return ways
+
+
+def _enough(site, info):
+    if site == 'X (Twitter)':
+        return True   # without a ready file yt-dlp reports an error instead
+    return 'entries' not in info and len({
+        f.get('height') for f in info.get('formats') or []
+        if f.get('height') and f.get('vcodec') != 'none' and f.get('acodec') == 'none'}) >= 2
+
+
+def _quick_read(url, ydl_opts, cookie_source, streams=False):
+    """Reads a YouTube or X link in one or two requests. None when the full way is needed.
+
+    streams=True also reads X's streaming lists (separate picture and sound).
+    """
+    site = detect_platform(url)
+    if cookie_source or site not in ('YouTube', 'X (Twitter)'):
+        return None
+    if site == 'YouTube' and not ydl_opts.get('js_runtimes'):
+        return None
+    try:
+        _prepare_quick_extractors()
+    except Exception as e:   # a newer yt-dlp may name these parts differently
+        log_error(f"quick reading is not available: {type(e).__name__}")
+        return None
+    for number, extra in list(enumerate(_quick_attempts(site)))[1 if streams else 0:]:
+        _quick.site, _quick.visitor, _quick.author, _quick.streams = site, None, None, number > 0
+        opts = {**ydl_opts, 'js_runtimes': {}, 'skip_download': True,
+                'extractor_args': {**(ydl_opts.get('extractor_args') or {}), **extra}}
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+                if info and _enough(site, info):
+                    if _quick.visitor and 'visitor_data' not in extra.get('youtube', {}):
+                        _set_visitor_id(_quick.visitor)
+                    if _quick.author and not info.get('channel'):
+                        info['channel'] = info['uploader'] = _quick.author
+                    _remember_link(url, cookie_source, ydl, info)
+                    return info
+        except yt_dlp.utils.DownloadCancelled:
+            raise
+        except Exception as e:
+            if classify_error(e) == 'network' or 'no video could be found' in str(e).lower():
+                raise
+            log_error(f"quick reading didn't work ({classify_error(e)}), trying another way")
+        finally:
+            _quick.site = None
+        if number:
+            _guest_token[0] = None
+        if 'visitor_data' in extra.get('youtube', {}):
+            _set_visitor_id(None)
+    return None
+
+
+def _file_size(fmt):
+    """The size of a ready-made file, asked from the site, or 0."""
+    try:
+        import urllib.request
+        request = urllib.request.Request(fmt['url'], method='HEAD', headers=fmt.get('http_headers') or {})
+        with urllib.request.urlopen(request, timeout=4) as answer:
+            return int(answer.headers.get('Content-Length') or 0)
+    except Exception:
+        return 0
+
+
+def link_sizes(url, cookie_source=None):
+    """{height: "~12 MB"} for the ready files of a link that was just read."""
+    recent = _recall_link(url, cookie_source)
+    files = {f['height']: f for f in (recent[0].get('formats') or []) if _is_ready_file(f)} if recent else {}
+    if not files:
+        return {}
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(min(6, len(files))) as pool:
+        sizes = dict(zip(files, pool.map(_file_size, files.values())))
+    return {str(height): format_bytes(size) for height, size in sizes.items() if size}
+
+
+def _is_ready_file(fmt):
+    """One of X's ready-made MP4s. They are H.264, though yt-dlp doesn't know it."""
+    return bool(fmt.get('height')) and not fmt.get('vcodec') and fmt.get('protocol') == 'https' \
+        and fmt.get('ext') == 'mp4' and 'twimg.com/' in str(fmt.get('url'))
+
+
 def extract_video_info(url, cookie_browser=None):
     """
     Extracts video details and sorted list of available resolutions
@@ -525,9 +754,13 @@ def extract_video_info(url, cookie_browser=None):
     ydl_opts.update(get_js_runtime_opts())
     ydl_opts.update(get_single_item_opts(url))
 
+    recent = _recall_link(url, cookie_browser)
+    info = recent[0] if recent else _quick_read(url, ydl_opts, cookie_browser)
     with husnexa_extractors.register(yt_dlp.YoutubeDL(ydl_opts)) as ydl:
-        info = husnexa_extractors.extract(ydl, url, download=False)
-        
+        if info is None:
+            info = husnexa_extractors.extract(ydl, url, download=False)
+            _remember_link(url, cookie_browser, ydl, info)
+
         if 'entries' in info:
             entries = list(info.get('entries', []))
             if not entries:
@@ -539,6 +772,7 @@ def extract_video_info(url, cookie_browser=None):
         formats = [f for f in formats if not is_watermarked(f)] or formats
         resolution_map = {}
         h264_heights = set()
+        sizes_later = False
         duration = info.get('duration') or 0
 
         # Calculate best audio stream size to add to video-only DASH streams
@@ -553,7 +787,7 @@ def extract_video_info(url, cookie_browser=None):
             height = f.get('height')
             vcodec = f.get('vcodec', 'none')
             # Ensure it has video
-            if height and vcodec != 'none':
+            if height and (vcodec != 'none' or _is_ready_file(f)):
                 fps = f.get('fps') or 30
                 
                 if height >= 2160:
@@ -581,6 +815,11 @@ def extract_video_info(url, cookie_browser=None):
 
                 fsize_str = format_bytes(fsize) if fsize else None
                 
+                if _is_ready_file(f):
+                    # Its stated bitrate is the peak, so a size worked out from it is far too big.
+                    h264_heights.add(height)
+                    fsize_str = None
+                    sizes_later = True
                 if str(vcodec).startswith(('avc', 'h264')):
                     h264_heights.add(height)
                 if height not in resolution_map or (fps and fps > resolution_map[height]['fps']):
@@ -623,6 +862,9 @@ def extract_video_info(url, cookie_browser=None):
         # Which qualities already come as H.264 (play everywhere) and which need converting.
         for r in resolutions:
             r['h264'] = r['height'] in h264_heights
+        # Facebook's good qualities must all be converted, but it also has a small ready file.
+        fast = platform == 'Facebook' and bool(resolutions) and not h264_heights and any(
+            f.get('format_id') == FAST_FORMAT for f in formats)
 
         # Estimated audio sizes based on duration
         audio_mp3_size = format_bytes(int(40000 * duration)) if duration else None
@@ -638,6 +880,9 @@ def extract_video_info(url, cookie_browser=None):
             'duration_seconds': int(info.get('duration') or 0),
             'thumbnail': info.get('thumbnail'),
             'resolutions': resolutions,
+            'fast': fast,
+            # The page asks for the sizes after showing the video (link_sizes).
+            'sizes_later': sizes_later and not any(r['filesize_str'] for r in resolutions),
             'audio_mp3_size': audio_mp3_size,
             'audio_m4a_size': audio_m4a_size,
             'audio_wav_size': audio_wav_size,
@@ -754,6 +999,8 @@ def without_watermark(selector):
 
 
 VIDEO_CONTAINERS = ('mp4', 'mkv')
+FAST_QUALITY = 'fast'   # the "Fast" button: a small file that needs no converting
+FAST_FORMAT = 'sd'
 
 
 def platform_folder_name(url, platform=None):
@@ -763,7 +1010,48 @@ def platform_folder_name(url, platform=None):
     return 'Other' if not name or name in ('Online Video', 'Video', 'Multi-Platform') else name
 
 
-def video_format_opts(quality_option, container='mp4'):
+def _short_side(fmt):
+    return min(fmt.get('height') or 0, fmt.get('width') or fmt.get('height') or 0)
+
+
+def _ready_and_parts(info, quality_option):
+    """X's ready files and its separate pictures, of the height that would be downloaded."""
+    q = str(quality_option)
+    formats = [f for f in info.get('formats') or [] if f.get('height') and f.get('vcodec') != 'none']
+    if q.isdigit():
+        formats = [f for f in formats if f['height'] <= int(q)]
+    elif q.endswith('p') and q[:-1].isdigit():
+        formats = [f for f in formats if _short_side(f) <= int(q[:-1])]
+    top = max((f['height'] for f in formats), default=0)
+    ready = [f for f in formats if f['height'] == top and f.get('protocol') == 'https']
+    parts = [f for f in formats if f['height'] == top and str(f.get('protocol')).startswith('m3u8')]
+    return ready, parts
+
+
+def needs_streams(info, media_type, quality_option):
+    """True when an X link read without its streaming lists has to be read with them.
+
+    Sound alone is a much smaller download from there, and a big ready file is only taken
+    after comparing it with them.
+    """
+    if any(str(f.get('protocol')).startswith('m3u8') for f in info.get('formats') or []):
+        return False
+    if media_type == 'audio':
+        return True
+    ready, _ = _ready_and_parts(info, quality_option)
+    return bool(ready) and _file_size(ready[-1]) > BIG_READY_FILE
+
+
+def ready_file_is_bigger(info, quality_option):
+    """True when X's ready-made file is much bigger than its separate picture and sound."""
+    ready, parts = _ready_and_parts(info, quality_option)
+    estimate = max((f.get('filesize_approx') or 0 for f in parts), default=0)
+    if not ready or not estimate:
+        return False
+    return _file_size(ready[-1]) > estimate * 1.4 + 2 * 1024 * 1024
+
+
+def video_format_opts(quality_option, container='mp4', prefer_ready=False):
     """yt-dlp options that deliver the chosen resolution in full, as an MP4 (or MKV).
 
     Resolution decides first: 'best' takes the highest the site has; a number takes the
@@ -771,6 +1059,7 @@ def video_format_opts(quality_option, container='mp4'):
     choice quietly became 1080p whenever the high resolutions were only offered as WebM.
     Now any codec is accepted and merged into an MP4 without re-encoding. Between streams
     of the same resolution, H.264 + AAC is preferred because every phone plays it.
+    prefer_ready takes a ready-made file before separate picture and sound of the same height.
     """
     # Sort by height (what the quality menu shows), not yt-dlp's 'res', which is the smaller
     # side and so treats a vertical 1080x1920 TikTok as "1080" rather than "1920".
@@ -783,9 +1072,15 @@ def video_format_opts(quality_option, container='mp4'):
         height = f'res:{int(q[:-1])}'
     else:
         height = 'height'
+    if q == FAST_QUALITY:
+        return {
+            'format': f'{FAST_FORMAT}/bv*+ba/b',
+            'format_sort': ['res:480', 'vcodec:h264', 'acodec:aac', 'ext:mp4:m4a'],
+            'merge_output_format': container if container in VIDEO_CONTAINERS else 'mp4',
+        }
     return {
         'format': 'bv*+ba/b',
-        'format_sort': [height, 'vcodec:h264', 'acodec:aac', 'ext:mp4:m4a'],
+        'format_sort': [height] + (['proto'] if prefer_ready else []) + ['vcodec:h264', 'acodec:aac', 'ext:mp4:m4a'],
         'merge_output_format': container if container in VIDEO_CONTAINERS else 'mp4',
     }
 
@@ -864,7 +1159,6 @@ def _run_ffmpeg(cmd, duration, progress_hook, cancel_event, tmp, pause_event=Non
     Cancel and pause are checked five times a second, whether or not ffmpeg prints anything,
     and a conversion that makes no progress for stall_seconds is stopped.
     """
-    import signal
     import subprocess
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             encoding='utf-8', errors='replace')
@@ -1154,6 +1448,81 @@ def remove_stale_conversions(folder):
             _remove_quietly(path)
 
 
+# ---- cutting a clip
+#
+# yt-dlp cuts clips by running FFmpeg on the video's address and waits for it without looking at
+# anything else. The watcher below adds what is missing: progress, pause, cancel, and an end when stuck.
+CLIP_STALL_SECONDS = 90
+_clip = threading.local()
+
+
+def _watch_clip(proc, job):
+    seen, idle, paused, before = 0, 0.0, False, time.monotonic()
+    try:
+        while proc.poll() is None:
+            time.sleep(0.25)
+            if job['cancel'] and job['cancel'].is_set():
+                proc.kill()
+                return
+            want_pause = bool(job['pause']) and not job['pause'].is_set()
+            if want_pause != paused and hasattr(signal, 'SIGSTOP'):
+                paused = want_pause
+                proc.send_signal(signal.SIGSTOP if paused else signal.SIGCONT)
+            position = 0
+            try:
+                with open(job['file'], 'r', encoding='utf-8', errors='replace') as f:
+                    found = re.findall(r'out_time_us=(\d+)', f.read())
+                position = int(found[-1]) if found else 0
+            except OSError:
+                pass
+            now = time.monotonic()
+            step, before = min(now - before, 1.0), now
+            if position != seen:
+                seen, idle = position, 0.0
+                if job['hook'] and job['seconds']:
+                    job['hook']({'status': 'cutting', 'percent': min(99.0, seen / 1e4 / job['seconds'])})
+            elif not paused:
+                idle += step
+            if idle > CLIP_STALL_SECONDS:
+                log_error(f"cutting the clip stopped: no progress for {int(idle)}s")
+                proc.kill()
+                return
+    except OSError:
+        pass   # it ended in the meantime
+    finally:
+        _children.discard(proc)
+
+
+def _prepare_clip(ydl_opts, ffmpeg_exe, seconds, hook, cancel_event, pause_event):
+    """Lets yt-dlp find FFmpeg for clips, and has that FFmpeg watched while it runs."""
+    import updater
+    from yt_dlp.downloader import external
+    from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+    # The part of yt-dlp that cuts clips doesn't look at the 'ffmpeg_location' option, only here.
+    FFmpegPostProcessor._ffmpeg_location.set(ffmpeg_exe)
+    if not getattr(external.Popen, '_hx_clip', False):
+        class WatchedPopen(external.Popen):
+            _hx_clip = True
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                job = getattr(_clip, 'job', None)
+                if job:
+                    _children.add(self)
+                    threading.Thread(target=_watch_clip, args=(self, job), daemon=True).start()
+
+        external.Popen = WatchedPopen
+    path = os.path.join(updater.get_local_appdata_dir(), f'clip-{threading.get_ident()}.progress')
+    ydl_opts['external_downloader_args'] = {'ffmpeg_o': ['-progress', path]}
+    _clip.job = {'file': path, 'seconds': seconds, 'hook': hook, 'cancel': cancel_event, 'pause': pause_event}
+
+
+def _finish_clip():
+    job, _clip.job = getattr(_clip, 'job', None), None
+    if job:
+        _remove_quietly(job['file'])
+
+
 def download_media(url, media_type, quality_option, output_path, progress_hook=None,
                    turbo_threads=8, cancel_event=None, pause_event=None,
                    clip_start=None, clip_end=None, embed_subtitles=False,
@@ -1220,6 +1589,8 @@ def download_media(url, media_type, quality_option, output_path, progress_hook=N
         e_val = end_sec if end_sec is not None else float('inf')
         ydl_opts['download_ranges'] = yt_dlp.utils.download_range_func(None, [(s_val, e_val)])
         ydl_opts['force_keyframes_at_cuts'] = True
+        _prepare_clip(ydl_opts, ffmpeg_exe, e_val - s_val if end_sec is not None else 0,
+                      progress_hook, cancel_event, pause_event)
 
     # Subtitles (Closed Captions)
     if embed_subtitles and media_type == 'video':
@@ -1266,6 +1637,18 @@ def download_media(url, media_type, quality_option, output_path, progress_hook=N
     ydl_opts['progress_hooks'] = [internal_hook]
     ydl_opts['postprocessor_hooks'] = [pp_hook]
 
+    # Subtitles are only complete when the link is read the full way.
+    recent = None
+    if not embed_subtitles:
+        recent = _recall_link(url, cookie_browser)
+        plain_opts = {k: v for k, v in ydl_opts.items() if k != 'postprocessors'}
+        if not recent and _quick_read(url, plain_opts, cookie_browser):
+            recent = _recall_link(url, cookie_browser)
+        if (recent and not cookie_browser and detect_platform(url) == 'X (Twitter)'
+                and needs_streams(recent[0], media_type, quality_option)):
+            if _quick_read(url, plain_opts, cookie_browser, streams=True):
+                recent = _recall_link(url, cookie_browser)
+
     q_upper = str(quality_option).upper()
     if media_type == 'audio':
         if q_upper == 'WAV':
@@ -1280,7 +1663,10 @@ def download_media(url, media_type, quality_option, output_path, progress_hook=N
         # Audio extraction must run before metadata/thumbnail embedding.
         ydl_opts['postprocessors'] = [audio_pp] + ydl_opts.get('postprocessors', [])
     else:
-        ydl_opts.update(video_format_opts(quality_option, container))
+        # X offers each quality as one ready H.264 file too: nothing to join afterwards.
+        prefer_ready = detect_platform(url) == 'X (Twitter)' and not (
+            recent and ready_file_is_bigger(recent[0], quality_option))
+        ydl_opts.update(video_format_opts(quality_option, container, prefer_ready))
         if container == 'mkv':
             # A site that sends one ready file (nothing to merge) still ends up as MKV:
             # the streams are copied into the new container, not re-encoded.
@@ -1296,9 +1682,32 @@ def download_media(url, media_type, quality_option, output_path, progress_hook=N
     note = None
 
     try:
-        # Single-pass extract_info with download=True completely eliminates duplicate network requests
         with husnexa_extractors.register(yt_dlp.YoutubeDL(ydl_opts)) as ydl:
-            info = husnexa_extractors.extract(ydl, url, download=True)
+            info = None
+            retried = False
+            while recent and info is None:
+                try:
+                    for cookie in recent[1]:
+                        ydl.cookiejar.set_cookie(cookie)
+                    info = ydl.process_ie_result(recent[0], download=True)
+                except yt_dlp.utils.DownloadCancelled:
+                    raise
+                except Exception as e:
+                    _forget_link(url, cookie_browser)
+                    if (cancel_event and cancel_event.is_set()) or classify_error(e) in ('network', 'disk', 'permission'):
+                        raise
+                    log_error(f"the kept link details no longer work ({classify_error(e)}), reading the link again")
+                    downloaded_files.clear()
+                    postprocessed_files.clear()
+                    recent = None
+                    if not retried:
+                        # YouTube sometimes refuses files asked for with a kept visitor id: get a new one.
+                        retried = True
+                        _set_visitor_id(None)
+                        if _quick_read(url, plain_opts, cookie_browser):
+                            recent = _recall_link(url, cookie_browser)
+            if info is None:
+                info = husnexa_extractors.extract(ydl, url, download=True)
             if info and 'entries' in info:
                 entries = [e for e in (info.get('entries') or []) if e]
                 info = entries[0] if entries else info
@@ -1368,6 +1777,8 @@ def download_media(url, media_type, quality_option, output_path, progress_hook=N
             _remove_request_files(output_path, tag)
             return {"cancelled": True}
         raise
+    finally:
+        _finish_clip()
 
 def download_bulk_queue(items, media_type, quality_option, output_path,
                         overall_hook=None, item_hook=None, cancel_event=None,

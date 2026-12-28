@@ -235,14 +235,15 @@ select { background: var(--card-2); border: 1px solid var(--line); border-radius
 .hint-icon svg { width: 30px; height: 30px; }
 .hint-title { font-weight: 700; font-size: 17px; }
 .platforms { font-size: 12px; color: var(--muted); margin-top: 8px; }
+/* The app logo's navy and silver, the same in both themes. */
 .crafted {
-  display: inline-flex; align-items: center; gap: 8px; margin-top: 14px;
-  padding: 6px 14px 6px 10px; border-radius: 99px;
-  background: var(--card); border: 1px solid var(--line);
-  font-size: 13px; color: var(--muted);
+  display: inline-flex; align-items: center; gap: 10px; margin-top: 14px;
+  padding: 7px 18px 7px 13px; border-radius: 99px;
+  background: #0c1730; border: 1.5px solid #8fa3bf;
+  font-size: 13px; color: #b9c8de;
 }
 .crafted img { height: 24px; width: auto; }
-.crafted b { font-weight: 800; color: var(--accent); }
+.crafted b { font-weight: 800; color: #fff; }
 
 /* ---------- settings ---------- */
 .group-title { font-size: 15px; font-weight: 700; color: var(--text); padding: 10px 4px 0; }
@@ -362,7 +363,7 @@ select { background: var(--card-2); border: 1px solid var(--line); border-radius
 .no-gap .section-head > :not(.hidden) ~ :not(.hidden) { margin-top: 0; margin-left: 10px; }
 .no-gap .progress-top > :not(.hidden) ~ :not(.hidden) { margin-top: 0; margin-left: 12px; }
 .no-gap .done-head > :not(.hidden) ~ :not(.hidden) { margin-top: 0; margin-left: 12px; }
-.no-gap .crafted > :not(.hidden) ~ :not(.hidden) { margin-top: 0; margin-left: 8px; }
+.no-gap .crafted > :not(.hidden) ~ :not(.hidden) { margin-top: 0; margin-left: 10px; }
 .no-gap .actionbar > :not(.hidden) ~ :not(.hidden) { margin-top: 0; margin-left: 10px; }
 .no-gap .wa-cleared > :not(.hidden) ~ :not(.hidden) { margin-top: 0; margin-left: 12px; }
 .no-gap .hint > :not(.hidden) ~ .platforms:not(.hidden) { margin-top: 16px; }

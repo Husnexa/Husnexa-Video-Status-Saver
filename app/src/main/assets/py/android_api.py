@@ -58,6 +58,17 @@ def engine_info():
     }
 
 
+def warm_up():
+    try:
+        import yt_dlp
+        downloader._prepare_quick_extractors()
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+            for name in ("Youtube", "Twitter", "TikTok", "Instagram", "Facebook"):
+                ydl.get_info_extractor(name)
+    except Exception:
+        pass   # only a head start; reading a link loads whatever is missing
+
+
 class _BusyGate:
     """A lock that tells the Kotlin side when a download starts and ends (for the notification)."""
 
@@ -97,6 +108,8 @@ class AndroidApi:
             downloader.remove_stale_conversions(self.get_default_download_dir())
         except Exception:
             pass
+        self._reading = {}
+        self._reading_lock = threading.Lock()
         self._page_calls = {}
         self._page_ids = itertools.count(1)
         husnexa_extractors.open_page = self._open_page
@@ -258,12 +271,37 @@ class AndroidApi:
             return {"error": "URL cannot be empty"}
         chosen, auto = self._cookie_args(cookie_browser)
         url = url.strip()
-        return self._with_deadline(
-            lambda: downloader.with_cookie_fallback(
-                url, lambda source: downloader.extract_video_info(url, cookie_browser=source), chosen, auto
-            ),
-            url,
-        )
+        # The same link may already be on its way (see prepare_link): wait for that answer.
+        with self._reading_lock:
+            job = self._reading.get(url)
+            mine = job is None
+            if mine:
+                job = self._reading[url] = {"done": threading.Event(), "result": None}
+        if not mine:
+            job["done"].wait(ANALYZE_TIMEOUT_SECONDS + 5)
+            return job["result"] or {"error": "Analysis failed."}
+        try:
+            job["result"] = self._with_deadline(
+                lambda: downloader.with_cookie_fallback(
+                    url, lambda source: downloader.extract_video_info(url, cookie_browser=source), chosen, auto
+                ),
+                url,
+            )
+            return job["result"]
+        finally:
+            with self._reading_lock:
+                self._reading.pop(url, None)
+            job["done"].set()
+
+    def prepare_link(self, url=""):
+        """Reads a copied link ahead, so it is there when the user taps it. Only for known video sites."""
+        url = str(url or "").strip()
+        if downloader.detect_platform(url) in ("Online Video", "Snapchat") or downloader.is_playlist_url(url):
+            return {"success": False}
+        return {"success": "error" not in self.analyze_url(url)}
+
+    def link_sizes(self, url=""):
+        return downloader.link_sizes(str(url or "").strip())
 
     def analyze_bulk(self, raw_text="", cookie_browser=None):
         if not raw_text or not raw_text.strip():
@@ -329,6 +367,9 @@ class AndroidApi:
                 pct = float(d.get("percent") or 0)
                 self._js(f"window.update_progress({pct:.1f}, '', '', '', '', "
                          "'Converting so it plays on every phone…');", key="progress")
+            elif status == "cutting":
+                pct = float(d.get("percent") or 0)
+                self._js(f"window.update_progress({pct:.1f}, '', '', '', '', 'Cutting the clip…');", key="progress")
             elif status == "finished" and single:
                 self._js("window.update_progress(100, '', '', '', '', 'Processing & Finalizing...');", key="progress")
 
@@ -452,6 +493,8 @@ class AndroidApi:
             if d.get("status") == "converting":
                 self._queue.update(job["id"], percent=round(float(d.get("percent") or 0), 1),
                                    converting=True, size="", speed="", eta="")
+            if d.get("status") == "cutting":
+                self._queue.update(job["id"], percent=round(float(d.get("percent") or 0), 1))
             if d.get("status") == "downloading":
                 now = time.monotonic()
                 if now - state["last"] >= 0.6:

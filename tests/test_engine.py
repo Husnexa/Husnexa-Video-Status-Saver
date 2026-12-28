@@ -239,7 +239,7 @@ class Saving(unittest.TestCase):
         }.items():
             os.makedirs(os.path.join(cls.root, folder))
             make(os.path.join(cls.root, folder, 'Same title.mp4'), '-f', 'lavfi', '-i', args[0], '-c:v', args[1],
-                 '-pix_fmt', 'yuv420p')
+                 '-pix_fmt', 'yuv420p', '-movflags', '+faststart')   # this server can't jump inside a file
 
         class Quiet(http.server.SimpleHTTPRequestHandler):
             def log_message(self, *args):
@@ -295,6 +295,47 @@ class Saving(unittest.TestCase):
                 threading.Timer(0.0, cancel.set).start()
 
         self.assertEqual(self.get('vp9', progress_hook=hook, cancel_event=cancel), {'cancelled': True})
+        self.assertEqual(os.listdir(self.out), [])
+
+    def clip(self, **options):
+        # Like in the app: FFmpeg isn't on the PATH, only its full path is known.
+        path, os.environ['PATH'] = os.environ['PATH'], ''
+        self.addCleanup(os.environ.__setitem__, 'PATH', path)
+        return self.get('b', **options)
+
+    def test_clip(self):
+        seen = []
+        result = self.clip(clip_start='0:00.5', clip_end='0:01.5', progress_hook=lambda d: seen.append(d['status']))
+        self.assertAlmostEqual(downloader.probe_media(result['file_path'])['duration'], 1.0, delta=0.15)
+        self.assertEqual(len(os.listdir(self.out)), 1)
+        self.assertIsNone(downloader._clip.job)
+
+    def test_pause_while_cutting(self):
+        if not hasattr(downloader.signal, 'SIGSTOP'):
+            self.skipTest('Windows cannot pause a process')
+        pause = threading.Event()
+        threading.Timer(2.5, pause.set).start()
+        begin = time.monotonic()
+        self.assertTrue(self.clip(clip_start='0:00', clip_end='0:02', pause_event=pause)['success'])
+        self.assertGreater(time.monotonic() - begin, 2)
+
+    def test_cancel_while_cutting(self):
+        cancel = threading.Event()
+        cancel_later = threading.Timer(0.5, cancel.set)
+        self.addCleanup(cancel_later.cancel)
+        cancel_later.start()
+        begin = time.monotonic()
+        # Input read at one tenth of real speed: without the cancel this takes 20 seconds.
+        slow = downloader._prepare_clip
+
+        def prepare(opts, *args):
+            slow(opts, *args)
+            opts['external_downloader_args']['ffmpeg_i'] = ['-readrate', '0.1']
+
+        downloader._prepare_clip = prepare
+        self.addCleanup(setattr, downloader, '_prepare_clip', slow)
+        self.assertEqual(self.clip(clip_start='0:00', clip_end='0:02', cancel_event=cancel), {'cancelled': True})
+        self.assertLess(time.monotonic() - begin, 8)
         self.assertEqual(os.listdir(self.out), [])
 
     def test_stale_conversions_are_removed(self):
@@ -478,6 +519,203 @@ class SnapchatLive(unittest.TestCase):
         if not shared:
             self.skipTest('this profile has no Spotlight share copies right now')
         self.assertIn('.1034.IRZXSOY', self._picked(shared[0]['url'])['url'])
+
+
+class QuickLinks(unittest.TestCase):
+    """Reading a link once and quickly, with the full way as the safety net."""
+    URL = 'https://www.youtube.com/watch?v=abc'
+
+    def setUp(self):
+        downloader._recent.clear()
+        self.addCleanup(downloader._recent.clear)
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.reads, self.downloads = [], []
+        self.broken = {}
+        test = self
+
+        class FakeYdl(yt_dlp.YoutubeDL):
+            def extract_info(self, url, download=True, **kw):
+                quick = self.params.get('js_runtimes') == {}
+                test.reads.append('quick' if quick else 'full')
+                if quick and 'quick' in test.broken:
+                    raise yt_dlp.utils.DownloadError(test.broken['quick'])
+                info = test.info(quick)
+                return test.save(self, info) if download else info
+
+            def process_ie_result(self, info, download=True, **kw):
+                test.downloads.append('kept')
+                if 'once' in test.broken:
+                    raise yt_dlp.utils.DownloadError(test.broken.pop('once'))
+                if 'kept' in test.broken:
+                    raise yt_dlp.utils.DownloadError(test.broken['kept'])
+                return test.save(self, info)
+
+        self.addCleanup(setattr, yt_dlp, 'YoutubeDL', yt_dlp.YoutubeDL)
+        self.addCleanup(setattr, downloader, 'find_js_runtimes', downloader.find_js_runtimes)
+        yt_dlp.YoutubeDL = FakeYdl
+        downloader.find_js_runtimes = lambda: {'quickjs': {}}
+
+    def info(self, quick):
+        formats = YOUTUBE if not (quick and self.broken.get('few')) else YOUTUBE[:1]
+        return {'id': 'abc', 'title': 'T', 'webpage_url': self.URL, 'extractor': 'youtube',
+                'extractor_key': 'Youtube', 'formats': [dict(f) for f in formats]}
+
+    def save(self, ydl, info):
+        path = os.path.join(self.dir, 'T.mp4')
+        with open(path, 'wb') as f:
+            f.write(b'x')
+        return dict(info, requested_downloads=[{'filepath': path}])
+
+    def download(self, **kw):
+        return downloader.download_media(self.URL, 'video', '1080', self.dir, **kw)
+
+    def test_download_uses_what_analyze_read(self):
+        self.assertTrue(downloader.extract_video_info(self.URL)['resolutions'])
+        self.assertTrue(self.download()['success'])
+        self.assertEqual((self.reads, self.downloads), (['quick'], ['kept']))
+
+    def test_without_analyze_it_is_still_quick(self):
+        self.assertTrue(self.download()['success'])
+        self.assertEqual((self.reads, self.downloads), (['quick'], ['kept']))
+
+    def test_dead_address_reads_the_link_again(self):
+        downloader.extract_video_info(self.URL)
+        self.broken['kept'] = 'unable to download video data: HTTP Error 403: Forbidden'
+        self.assertTrue(self.download()['success'])
+        self.assertEqual(self.reads, ['quick', 'quick', 'full'])   # once more quickly, then the full way
+        self.assertEqual(self.downloads, ['kept', 'kept'])
+
+    def test_refused_visitor_id_is_replaced(self):
+        downloader._set_visitor_id('old')
+        self.addCleanup(downloader._set_visitor_id, None)
+        downloader.extract_video_info(self.URL)
+        self.broken['once'] = 'unable to download video data: HTTP Error 403: Forbidden'
+        self.assertTrue(self.download()['success'])
+        self.assertEqual((self.reads, self.downloads), (['quick', 'quick'], ['kept', 'kept']))
+        self.assertIsNone(downloader._visitor_id())
+
+    def test_no_internet_is_reported_at_once(self):
+        downloader.extract_video_info(self.URL)
+        self.broken['kept'] = 'timed out'
+        with self.assertRaises(yt_dlp.utils.DownloadError):
+            self.download()
+        self.assertEqual(self.reads, ['quick'])
+
+    def test_quick_way_refused_or_incomplete(self):
+        self.broken['quick'] = 'Sign in to confirm you are not a bot'
+        self.assertTrue(downloader.extract_video_info(self.URL)['resolutions'])
+        self.assertEqual(self.reads, ['quick', 'full'])
+        self.assertTrue(downloader.extract_video_info(self.URL)['resolutions'])
+        self.assertEqual(self.reads, ['quick', 'full'])   # the second time nothing is read
+        self.reads.clear()
+        downloader._recent.clear()
+        self.broken = {'few': True}
+        self.assertGreater(len(downloader.extract_video_info(self.URL)['resolutions']), 2)
+        self.assertEqual(self.reads, ['quick', 'full'])
+
+    def test_sign_in_and_subtitles_use_the_full_way(self):
+        self.assertIsNone(downloader._quick_read(self.URL, {'js_runtimes': {'quickjs': {}}}, 'file'))
+        downloader.extract_video_info(self.URL)
+        self.download(embed_subtitles=True)
+        self.assertEqual((self.reads, self.downloads), (['quick', 'full'], []))
+
+    def test_old_details_and_lists_are_not_kept(self):
+        downloader.extract_video_info(self.URL)
+        self.assertIsNotNone(downloader._recall_link(self.URL, None))
+        self.assertIsNone(downloader._recall_link(self.URL, 'file'))
+        self.addCleanup(setattr, downloader, 'RECENT_SECONDS', downloader.RECENT_SECONDS)
+        downloader.RECENT_SECONDS = -1
+        self.assertIsNone(downloader._recall_link(self.URL, None))
+        downloader._recent.clear()
+        downloader._remember_link('u', None, None, {'entries': []})
+        self.assertFalse(downloader._recent)
+
+    def test_kept_visitor_id_is_tried_first_and_dropped_when_refused(self):
+        downloader._set_visitor_id('abc')
+        self.addCleanup(downloader._set_visitor_id, None)
+        self.assertEqual(len(downloader._quick_attempts('YouTube')), 2)
+        self.broken['quick'] = 'Sign in to confirm you are not a bot'
+        downloader.extract_video_info(self.URL)
+        self.assertEqual(self.reads, ['quick', 'quick', 'full'])
+        self.assertIsNone(downloader._visitor_id())
+
+    def test_copied_link_is_read_once(self):
+        api, reads, answers = android_api.AndroidApi(lambda m: None), [], []
+        self.addCleanup(setattr, downloader, 'extract_video_info', downloader.extract_video_info)
+        go = threading.Event()
+
+        def slow(url, cookie_browser=None):
+            reads.append(url)
+            go.wait(5)
+            return {'title': 'T'}
+
+        downloader.extract_video_info = slow
+        threads = [threading.Thread(target=lambda w=w: answers.append(w(self.URL))) for w in (api.prepare_link, api.analyze_url)]
+        for t in threads:
+            t.start()
+            time.sleep(0.2)
+        go.set()
+        for t in threads:
+            t.join(5)
+        self.assertEqual(len(reads), 1)
+        self.assertIn({'title': 'T'}, answers)
+        self.assertFalse(api.prepare_link('https://my-bank.example/secret')['success'])
+        self.assertEqual(len(reads), 1)
+
+
+class ReadyFiles(unittest.TestCase):
+    X = [dict(v('hls-1080', 1080, 'mp4', 'avc1.640032', 1400), protocol='m3u8_native', filesize_approx=20 << 20),
+         dict(a('hls-audio', 'mp4', 'aac', 128), protocol='m3u8_native'),
+         dict(v('http-720', 720, 'mp4', None, 2176), acodec=None, protocol='https'),
+         dict(v('http-1080', 1080, 'mp4', None, 10368), acodec=None, protocol='https')]
+
+    def test_x_takes_the_ready_file_of_the_same_quality(self):
+        self.assertEqual(pick(self.X, downloader.video_format_opts('1080', prefer_ready=True)), 'http-1080')
+        self.assertEqual(pick(self.X, downloader.video_format_opts('720', prefer_ready=True)), 'http-720')
+        self.assertEqual(pick(self.X, downloader.video_format_opts('1080')), 'hls-1080+hls-audio')
+
+    def test_x_streams_are_read_for_sound_and_big_files(self):
+        self.addCleanup(setattr, downloader, '_file_size', downloader._file_size)
+        ready = {'formats': self.X[2:]}
+        downloader._file_size = lambda f: 20 << 20
+        self.assertFalse(downloader.needs_streams(ready, 'video', '1080'))
+        self.assertTrue(downloader.needs_streams(ready, 'audio', 'mp3'))
+        self.assertFalse(downloader.needs_streams({'formats': self.X}, 'audio', 'mp3'))
+        downloader._file_size = lambda f: 141 << 20
+        self.assertTrue(downloader.needs_streams(ready, 'video', '1080'))
+        self.assertFalse(downloader.needs_streams({'formats': self.X}, 'video', '1080'))
+
+    def test_x_menu_shows_every_ready_quality(self):
+        files = [{'format_id': f'http-{h}', 'url': f'https://video.twimg.com/{h}.mp4', 'ext': 'mp4', 'height': h,
+                  'width': h * 16 // 9, 'protocol': 'https', 'tbr': 10368} for h in (270, 720, 1080)]
+        self.addCleanup(downloader._recent.clear)
+        downloader._recent[('https://x.com/a/status/1', '', None)] = (time.monotonic(), json.dumps(
+            {'id': '1', 'title': 'T', 'duration': 114, 'formats': files}), [])
+        got = downloader.extract_video_info('https://x.com/a/status/1')
+        self.assertEqual([(r['height'], r['h264'], r['filesize_str']) for r in got['resolutions']],
+                         [(1080, True, None), (720, True, None), (270, True, None)])
+        self.assertTrue(got['sizes_later'])
+
+    def test_quality_is_never_lowered_for_a_ready_file(self):
+        self.assertEqual(pick(self.X[:3], downloader.video_format_opts('best', prefer_ready=True)), 'hls-1080+hls-audio')
+
+    def test_much_bigger_ready_file_is_refused(self):
+        import urllib.request
+        from unittest import mock
+        for size, bigger in ((21 << 20, False), (141 << 20, True)):
+            answer = mock.MagicMock()
+            answer.__enter__.return_value.headers = {'Content-Length': str(size)}
+            with mock.patch.object(urllib.request, 'urlopen', return_value=answer):
+                self.assertEqual(downloader.ready_file_is_bigger({'formats': self.X}, '1080'), bigger)
+
+    def test_fast_takes_facebooks_small_file(self):
+        fb = [v('dash', 1080, 'mp4', 'vp09.00.40.08', 1872), a('sound', 'm4a', 'mp4a.40.29', 49),
+              {'format_id': 'sd', 'url': 'https://x.invalid/sd', 'ext': 'mp4'},
+              {'format_id': 'hd', 'url': 'https://x.invalid/hd', 'ext': 'mp4'}]
+        self.assertEqual(pick(fb, video_opts('fast'), 'Facebook'), 'sd')
+        self.assertEqual(pick(fb, video_opts('1080'), 'Facebook'), 'dash+sound')
+        self.assertEqual(pick(fb[:2], video_opts('fast'), 'Facebook'), 'dash+sound')
 
 
 @unittest.skipUnless(LIVE, 'needs --live (internet)')

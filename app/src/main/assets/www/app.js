@@ -134,6 +134,12 @@
   const input = $('linkInput');
   function autoGrow() { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight + 2, 160) + 'px'; }
   input.addEventListener('input', autoGrow);
+  // A link pasted into the empty box is read right away, without pressing Analyze.
+  input.addEventListener('paste', (e) => {
+    const text = ((e.clipboardData && e.clipboardData.getData('text')) || '').trim();
+    if (input.value.trim() || !/^https?:\/\/\S+$/i.test(text)) return;
+    setTimeout(() => { if (input.value.trim() === text) analyze(); }, 0);
+  });
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !input.value.includes('\n')) { e.preventDefault(); analyze(); } });
 
   $('pasteBtn').addEventListener('click', async () => {
@@ -150,6 +156,8 @@
     const res = await api.check_clipboard_url();
     if (res && res.has_url && res.url !== state.lastDismissedClip && res.url !== (state.single && state.single.webpage_url)) {
       $('clipUrl').textContent = res.url;
+      // Read it ahead: by the time it is tapped, the video is usually there.
+      if (!isPlaylistUrl(res.url)) api.prepare_link(res.url).catch(() => {});
       show($('clipChip'), true);
     } else {
       show($('clipChip'), false);
@@ -254,6 +262,13 @@
     show($('resultCard'), true);
     show($('doneCard'), false);
     updateActionBar();
+    if (data.sizes_later) {
+      api.link_sizes(data.webpage_url).then((sizes) => {
+        if (state.single !== data) return;
+        res.forEach((r) => { r.filesize_str = r.filesize_str || (sizes || {})[r.height] || null; });
+        renderQualities();
+      }).catch(() => {});
+    }
   }
 
   // The quality's usual name comes from the short side: a vertical 1080x1920 video is "1080p".
@@ -262,12 +277,16 @@
   const needsConverting = (r) => !r.h264 && (state.settings.container || 'mp4') !== 'mkv';
 
   // Default: the best quality up to 1080p. 2K, 4K and 8K must be converted for a long time, so
-  // they are only used when chosen. A long video starts at one that needs no converting, if it is HD.
+  // they are only used when chosen. A long video starts at one that needs no converting, if it is HD,
+  // and any video does when the ready quality is nearly as good.
   function pickDefaultHeight(res, seconds) {
     const top = (list) => Math.max(...list.map((r) => r.height));
     const usual = res.filter((r) => shortSide(r) <= 1080);
     if (!usual.length) return Math.min(...res.map((r) => r.height));
-    if (seconds > 300 && needsConverting(usual.find((r) => r.height === top(usual)))) {
+    const best = usual.find((r) => r.height === top(usual));
+    const close = usual.filter((r) => !needsConverting(r) && shortSide(r) >= 0.8 * shortSide(best));
+    if (needsConverting(best) && close.length) return top(close);
+    if (seconds > 300 && needsConverting(best)) {
       const ready = usual.filter((r) => !needsConverting(r) && shortSide(r) >= 720);
       if (ready.length) return top(ready);
       const hd = usual.filter((r) => shortSide(r) <= 720);
@@ -297,6 +316,9 @@
         slow: p > 1080 && needsConverting(r),
         };
       });
+      if (d.fast && (state.settings.container || 'mp4') !== 'mkv') {
+        chips.push({ value: 'fast', label: 'Fast', sub: 'Lower quality' });
+      }
       if (!chips.length) chips = [{ value: 'best', label: 'Original', sub: 'Best available' }];
     } else {
       chips = [
@@ -474,6 +496,7 @@
   }
 
   function qualityName(d, quality) {
+    if (quality === 'fast') return 'Fast';
     const r = (d.resolutions || []).find((x) => String(x.height) === quality);
     return r ? shortSide(r) + 'p' : 'Best';
   }
@@ -621,7 +644,7 @@
     else if (j.status === 'done') sub = '✓ ' + (j.note || 'Saved');
     else if (j.status === 'cancelled') sub = 'Cancelled';
     else sub = j.error || 'Failed';
-    const fmt = queueLabels[j.id] || (j.media_type === 'audio' ? j.quality : (j.quality === 'best' ? 'Best' : j.quality.replace(/p$/, '') + 'p'));
+    const fmt = queueLabels[j.id] || (j.media_type === 'audio' ? j.quality : (j.quality === 'best' ? 'Best' : j.quality === 'fast' ? 'Fast' : j.quality.replace(/p$/, '') + 'p'));
     return `${fmt} · ${sub}`;
   }
 
