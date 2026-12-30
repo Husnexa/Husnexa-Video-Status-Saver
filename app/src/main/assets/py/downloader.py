@@ -30,6 +30,7 @@ PLATFORM_HOSTS = (
     ('Pinterest', ('pinterest.com', 'pin.it')),
     ('Dailymotion', ('dailymotion.com',)),
     ('Snapchat', ('snapchat.com',)),
+    ('Threads', ('threads.com', 'threads.net')),
 )
 
 COOKIE_BROWSERS = ('chrome', 'edge', 'brave', 'firefox', 'opera', 'chromium', 'vivaldi')
@@ -225,7 +226,7 @@ def friendly_error(error, tried_cookies=False):
             if tried_cookies and kind in COOKIE_KINDS:
                 return f"{message.split('. ')[0].rstrip('.')}. {TRIED_COOKIES_HINT}"
             return message
-    text = re.sub(r'^(ERROR:\s*)?(\[HusnexaSnapchat\]\s*)?', '', str(error).strip())
+    text = re.sub(r'^(ERROR:\s*)?(\[Husnexa(Snapchat|Threads)\]\s*([\w-]+: )?)?', '', str(error).strip())
     if not text:
         return "The download failed. Please try again."
     return text[:297] + '...' if len(text) > 300 else text

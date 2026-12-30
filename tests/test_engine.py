@@ -718,6 +718,69 @@ class ReadyFiles(unittest.TestCase):
         self.assertEqual(pick(fb[:2], video_opts('fast'), 'Facebook'), 'dash+sound')
 
 
+class ThreadsPosts(unittest.TestCase):
+    VIDEO = {'video_versions': [{'url': 'https://cdn.example/a.mp4'}, {'url': 'https://cdn.example/a.mp4'}],
+             'original_width': 1080, 'original_height': 1920}
+
+    def read(self, post, final='https://www.threads.com/@someone/post/CODE1?x=1'):
+        page = '<script type="application/json">' + json.dumps({'data': [post]}) + '</script>'
+        ydl = yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True})
+        ie = hx.HusnexaThreadsIE(ydl)
+        reply = type('Reply', (), {'url': final})()
+        ie._download_webpage_handle = lambda *a, **k: (page, reply)
+        return ie.extract('https://www.threads.com/share/abc')
+
+    def message(self, *args):
+        with self.assertRaises(Exception) as caught:
+            self.read(*args)
+        return downloader.friendly_error(Exception(f'ERROR: {caught.exception}'))
+
+    def test_links(self):
+        for url in ('https://www.threads.com/share/abc', 'https://threads.net/@a.b/post/C-1_x?xmt=1',
+                    'https://www.threads.net/t/C1'):
+            self.assertEqual(downloader.detect_platform(url), 'Threads')
+            self.assertEqual(hx.pick_ie_key(url), 'HusnexaThreads')
+            self.assertTrue(hx.HusnexaThreadsIE.suitable(url), url)
+        self.assertIsNone(hx.pick_ie_key('https://notthreads.com/t/C1'))
+
+    def test_one_video(self):
+        info = self.read({'code': 'CODE1', 'media_type': 2, 'user': {'username': 'someone'},
+                          'caption': {'text': 'A  sample\nclip'}, **self.VIDEO})
+        self.assertEqual((info['title'], info['uploader']), ('A sample clip', 'someone'))
+        self.assertEqual([f['url'] for f in info['formats']], ['https://cdn.example/a.mp4'])
+
+    def test_real_sizes_and_the_full_quality(self):
+        """The ready file's own size is shown, not the original's, and the original is offered too."""
+        def part(kind, codec, extra):
+            return (f'<AdaptationSet contentType="{kind}"><Representation id="{kind}1" mimeType="{kind}/mp4" '
+                    f'codecs="{codec}" bandwidth="900000" {extra}><BaseURL>https://cdn.example/{kind}.mp4</BaseURL>'
+                    '<SegmentBase indexRange="1-2"><Initialization range="0-1"/></SegmentBase>'
+                    '</Representation></AdaptationSet>')
+        manifest = ('<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT5S"><Period>'
+                    + part('video', 'avc1.640028', 'width="1080" height="1920"') + part('audio', 'mp4a.40.2', '')
+                    + '</Period></MPD>')
+        video = dict(self.VIDEO, video_versions=[{'url': 'https://cdn.example/a.mp4', 'width': 720, 'height': 1280}])
+        info = self.read({'code': 'CODE1', 'media_type': 2, 'video_dash_manifest': manifest, **video})
+        self.assertEqual(sorted(f.get('height') or 0 for f in info['formats']), [0, 1280, 1920])
+        for broken in ('', 'not xml', None):
+            info = self.read({'code': 'CODE1', 'media_type': 2, 'video_dash_manifest': broken, **video})
+            self.assertEqual([f['height'] for f in info['formats']], [1280])
+
+    def test_several_and_quoted_videos(self):
+        photo = {'image_versions2': {}}
+        info = self.read({'code': 'CODE1', 'media_type': 8, 'carousel_media': [self.VIDEO, photo, self.VIDEO]})
+        self.assertEqual([e['id'] for e in info['entries']], ['CODE1-1', 'CODE1-2'])
+        for kind in ('quoted_post', 'reposted_post'):
+            post = {'code': 'CODE1', 'media_type': 19, 'text_post_app_info': {'share_info': {kind: self.VIDEO}}}
+            self.assertTrue(self.read(post)['formats'])
+
+    def test_clear_messages(self):
+        self.assertEqual(self.message({'code': 'CODE1', 'media_type': 19}), 'This Threads post has no video.')
+        gone = 'This Threads post could not be read. It may be private or deleted.'
+        self.assertEqual(self.message({'code': 'OTHER', 'media_type': 2, **self.VIDEO}), gone)
+        self.assertEqual(self.message({}, 'https://www.threads.com/login'), gone)
+
+
 @unittest.skipUnless(LIVE, 'needs --live (internet)')
 class NetworkFallback(unittest.TestCase):
     """On connections whose IPv4 address YouTube flags as a bot, the IPv6 retry should still work.
