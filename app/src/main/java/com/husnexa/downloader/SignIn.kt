@@ -43,6 +43,8 @@ object SignIn {
             listOf("https://www.tiktok.com"), listOf(".tiktok.com"), "sessionid"),
         Site("reddit", "Reddit", "https://www.reddit.com/login/",
             listOf("https://www.reddit.com"), listOf(".reddit.com"), "reddit_session"),
+        Site("vimeo", "Vimeo", "https://vimeo.com/log_in",
+            listOf("https://vimeo.com"), listOf(".vimeo.com"), "vimeo"),
     )
 
     fun site(id: String?) = SITES.firstOrNull { it.id == id }

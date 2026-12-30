@@ -73,7 +73,7 @@ while the download engine sets itself up.
 - **Video (MP4 or MKV) or audio (MP3, M4A, WAV)**, clip a part, embed subtitles and cover art
 - **Playlists and many links at once**, plus a **queue** that keeps downloading in the background
 - **WhatsApp and WhatsApp Business status saver**: shows only statuses (never your chat photos or videos), save one or all, clear the list
-- **Sign in inside the app** (X, Instagram, Facebook, TikTok, Reddit) for private and 18+ posts
+- **Sign in inside the app** (X, Instagram, Facebook, TikTok, Reddit, Vimeo) for private and 18+ posts
 - **Updates itself:** the download engine stays current on its own, and new app versions
   are offered in the app the moment they are released here
 - Saves to **Download/Husnexa**, optionally one folder per site

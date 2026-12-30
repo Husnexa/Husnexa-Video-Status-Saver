@@ -718,6 +718,23 @@ class ReadyFiles(unittest.TestCase):
         self.assertEqual(pick(fb[:2], video_opts('fast'), 'Facebook'), 'dash+sound')
 
 
+class VimeoSignIn(unittest.TestCase):
+    """yt-dlp needs a signed-in session for Vimeo, and knows one by the cookie the app saves."""
+
+    def test_saved_cookie_counts_as_signed_in(self):
+        from yt_dlp.extractor.vimeo import VimeoIE
+        path = os.path.join(tempfile.mkdtemp(), 'cookies.txt')
+        with open(path, 'w', encoding='utf-8') as f:   # the lines SignIn.kt writes
+            f.write('# Netscape HTTP Cookie File\n.vimeo.com\tTRUE\t/\tTRUE\t4102444800\tvimeo\tabc\n')
+        for opts, expected in (({}, False), ({'cookiefile': path}, True)):
+            with yt_dlp.YoutubeDL({'quiet': True, **opts}) as ydl:
+                self.assertEqual(VimeoIE(ydl)._is_logged_in, expected)
+
+    def test_signed_out_message_points_to_sign_in(self):
+        error = Exception('ERROR: [vimeo] 1: The web client only works when logged-in. Use --cookies for the login')
+        self.assertEqual(downloader.classify_error(error), 'login')
+
+
 class ThreadsPosts(unittest.TestCase):
     VIDEO = {'video_versions': [{'url': 'https://cdn.example/a.mp4'}, {'url': 'https://cdn.example/a.mp4'}],
              'original_width': 1080, 'original_height': 1920}
